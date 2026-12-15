@@ -19,7 +19,7 @@ pub const BROADCAST: Mac = [0xFF; 6];
 /// the port a room listens on unless told otherwise
 pub const DEFAULT_PORT: u16 = 24873;
 /// rooms and members on another version don't meet
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// biggest message, a beacon or packet w/ room to spare
 const LARGEST: usize = 64 * 1024;
 /// how long joining waits for the room to answer
@@ -31,6 +31,8 @@ pub struct Member {
     pub nickname: String,
     pub mac: Mac,
     pub game: String,
+    /// what the member's program wants the others to know, a line of its own making
+    pub note: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +41,7 @@ enum ToRoom {
     /// the game the member plays now, none when nothing
     Playing(String),
     Packet { to: Mac, body: Vec<u8> },
+    Note(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,7 +198,7 @@ fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &Ato
         if write(&mut stream, &welcome).is_err() {
             return;
         }
-        room.taken.push((Member { nickname: nickname.clone(), mac, game: String::new() }, writer));
+        room.taken.push((Member { nickname: nickname.clone(), mac, game: String::new(), note: String::new() }, writer));
         room.announce();
         mac
     };
@@ -217,6 +220,12 @@ fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &Ato
             ToRoom::Playing(game) => {
                 if let Some((member, _)) = room.taken.iter_mut().find(|(member, _)| member.mac == mac) {
                     member.game = game;
+                }
+                room.announce();
+            }
+            ToRoom::Note(note) => {
+                if let Some((member, _)) = room.taken.iter_mut().find(|(member, _)| member.mac == mac) {
+                    member.note = note;
                 }
                 room.announce();
             }
@@ -382,6 +391,16 @@ impl Link {
         let _ = self.outbox.send(ToRoom::Packet { to, body });
     }
 
+    /// who's in the room, this program too
+    pub fn members(&self) -> Vec<Member> {
+        self.shared.members.lock().map(|members| members.clone()).unwrap_or_default()
+    }
+
+    /// tells everyone in the room, and whoever joins later, the note
+    pub fn note(&self, note: &str) {
+        let _ = self.outbox.send(ToRoom::Note(note.to_owned()));
+    }
+
     /// what came since the last call and from whom
     pub fn receive(&self) -> Vec<(Mac, Vec<u8>)> {
         self.shared.inbox.lock().map(|mut inbox| inbox.drain(..).collect()).unwrap_or_default()
@@ -456,6 +475,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(first.members().len(), 2);
+        to_first.note("green #FF8800");
+        for _ in 0..200 {
+            if second.members().iter().any(|member| member.note == "green #FF8800") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(to_second.members().iter().find(|member| member.mac == first.mac()).map(|member| member.note.as_str()), Some("green #FF8800"));
+        let late = Connection::join(&address, "late", "").unwrap();
+        for _ in 0..200 {
+            if late.members().len() == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(late.members().iter().any(|member| member.note == "green #FF8800"), "a late joiner hears notes made b4 it came");
+        drop(late);
         drop(second);
         for _ in 0..200 {
             if first.members().len() == 1 {
