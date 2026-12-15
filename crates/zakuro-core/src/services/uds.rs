@@ -714,7 +714,8 @@ fn send_to(system: &mut System, to: u16, channel: u8, size: u32, flags: u8, poin
         network_id: uds.network_id(),
         channel,
         from: uds.status.node_id,
-        to: if broadcast { BROADCAST_NODE } else { to },
+        // sent to everyone over the air, it's still for the node it names, the others drop it
+        to,
         payload: read(system, pointer, size as usize),
     };
     send(system, mac, &message);
