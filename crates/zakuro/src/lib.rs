@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -118,7 +118,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
             std::process::exit(2);
         }
     };
+    let own_settings = options.settings.as_ref().is_some_and(|file| settings::use_file(PathBuf::from(file)));
     let mut settings = Settings::load();
+    // a window w/ settings of its own is a console of its own
+    if own_settings {
+        settings.console_id = 0;
+    }
     // the console's own number, made the first time and kept, it tells this one apart from others over local wireless
     if settings.console_id == 0 {
         use std::hash::{BuildHasher, Hasher};
@@ -572,6 +577,9 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        if self.options.shared_keyboard {
+            event_loop.listen_device_events(DeviceEvents::Always);
+        }
 
         let size = self.window_size();
         let mut attributes = Window::default_attributes().with_title("Zakuro").with_inner_size(size);
@@ -663,6 +671,19 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.step(event_loop),
             _ => {}
+        }
+    }
+
+    /// with --shared-keyboard, the keys this window binds reach its game while another window is in front
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
+        let DeviceEvent::Key(key) = event else { return };
+        let PhysicalKey::Code(code) = key.physical_key else { return };
+        if !self.options.shared_keyboard || self.focused || !self.settings.keys.binds(code) {
+            return;
+        }
+        let pressed = key.state == ElementState::Pressed;
+        if !pressed || (self.game.is_some() && !self.menus.over_game()) {
+            self.keyboard.key(key.physical_key, pressed);
         }
     }
 

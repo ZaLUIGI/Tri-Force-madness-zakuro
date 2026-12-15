@@ -22,6 +22,10 @@ pub struct Options {
     pub hardware_rasterizer: Option<bool>,
     /// where saves live, instead of the usual place
     pub data: Option<String>,
+    /// the file this window keeps its settings in, instead of the one every window shares
+    pub settings: Option<String>,
+    /// this window's keys play even while another window is in front, for players sharing one keyboard
+    pub shared_keyboard: bool,
     /// interpret everything, whatever recompiled code there is
     pub interpreter: bool,
     /// play no sound (shh)
@@ -79,6 +83,9 @@ options:
   --fullscreen                     start in full screen
   --at <x,y>                       open the window there, so full screen is on that screen
   --focus-pad                      controllers only play while the window is in front
+  --settings <file>                keep this window's settings, its keys too, in file
+  --shared-keyboard                this window's keys play even while another window
+                                   is in front, for players sharing a keyboard
   --fast-forward <n>               fast forward at most n times the console's speed
   --state-save <file>              with --headless, save the state to file after the frames
   --state-load <file>              start the game from a state saved to file
@@ -109,6 +116,8 @@ pub fn parse() -> Result<Options, String> {
         recompiled: None,
         hardware_rasterizer: None,
         data: None,
+        settings: None,
+        shared_keyboard: false,
         interpreter: false,
         mute: false,
         fullscreen: false,
@@ -166,6 +175,8 @@ pub fn parse() -> Result<Options, String> {
             "--mute" => options.mute = true,
             "--fullscreen" => options.fullscreen = true,
             "--focus-pad" => options.focus_pad = true,
+            "--settings" => options.settings = Some(args.next().ok_or("--settings needs a file")?),
+            "--shared-keyboard" => options.shared_keyboard = true,
             "--state-save" => options.state_save = Some(args.next().ok_or("--state-save needs a file")?),
             "--state-load" => options.state_load = Some(args.next().ok_or("--state-load needs a file")?),
             "--room-host" => options.room_host = true,

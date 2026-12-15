@@ -732,8 +732,30 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// the system's place for a program's settings
+static OWN_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// keeps this window's settings in file, starting from the shared ones when it doesn't exist yet, true then
+pub fn use_file(file: PathBuf) -> bool {
+    let new = !file.exists();
+    if new {
+        if let Some(shared) = path() {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::copy(shared, &file);
+        }
+    }
+    let _ = OWN_FILE.set(file);
+    new
+}
+
+/// where the settings are kept
 fn path() -> Option<PathBuf> {
+    OWN_FILE.get().cloned().or_else(shared_path)
+}
+
+/// the system's place for a program's settings
+fn shared_path() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
         var("APPDATA")
