@@ -1398,15 +1398,15 @@ fn level_count(registers: &[u32], base: usize, width: u32, height: u32) -> u32 {
 
 /// one of a texture's sizes, its width and height, and where it starts in the texture's bytes and in its texels
 #[derive(Clone, Copy, Debug)]
-struct Level {
-    width: u32,
-    height: u32,
-    bytes: usize,
-    texels: usize,
+pub(crate) struct Level {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: usize,
+    pub(crate) texels: usize,
 }
 
 /// a texture's sizes, biggest first, one after another in memory like in the decoded texels
-fn texture_levels(format: TextureFormat, width: u32, height: u32, levels: u32) -> impl Iterator<Item = Level> {
+pub(crate) fn texture_levels(format: TextureFormat, width: u32, height: u32, levels: u32) -> impl Iterator<Item = Level> {
     let bits = format.bits_per_pixel() as u64;
     (0..levels).scan((0, 0), move |(bytes, texels), level| {
         let (width, height) = (width >> level, height >> level);
@@ -1576,6 +1576,7 @@ pub struct TextureCache {
     /// the texture pack whose pictures replace textures, and where a texture is laid out to hash it like Citra did
     pack: Option<Arc<crate::pack::Pack>>,
     rows: Vec<u8>,
+    recolor: Option<Arc<crate::recolor::Recolor>>,
 }
 
 /// addr, format, width, height and how many sizes
@@ -1589,6 +1590,8 @@ struct Decoded {
     hash: u64,
     bytes: Vec<u8>,
     texels: Arc<[[u8; 4]]>,
+    /// the texels drawn, recoloured or the same
+    shown: Arc<[[u8; 4]]>,
     /// the list it was last checked in, and how many writes that list had made by then
     checked: (u64, usize),
     replacement: Option<Arc<crate::pack::Material>>,
@@ -1605,6 +1608,19 @@ impl TextureCache {
         self.pack = pack;
         self.entries.clear();
         self.texels = 0;
+    }
+
+    /// draws the known copies of pictures in their slots' colours from now on, or as the title has them
+    pub fn set_recolor(&mut self, recolor: Option<Arc<crate::recolor::Recolor>>) {
+        self.recolor = recolor;
+        self.entries.clear();
+        self.texels = 0;
+    }
+
+    /// the texels to draw for these, recoloured when they're a known copy
+    fn shown(&self, data: &[u8], key: TextureKey, texels: &Arc<[[u8; 4]]>) -> Arc<[[u8; 4]]> {
+        let (_, format, width, height, _) = key;
+        self.recolor.as_ref().and_then(|recolor| recolor.apply(data, format, width, height, texels)).unwrap_or_else(|| texels.clone())
     }
 
     /// drops every texture, memory having been put back like a save state had it
@@ -1638,7 +1654,7 @@ impl TextureCache {
             .written
             .iter()
             .any(|&(start, length, at)| at > writes && start < addr.saturating_add(size) && addr < start.saturating_add(length));
-        (list == self.list && !overwritten).then(|| (decoded.texels.clone(), decoded.replacement.clone()))
+        (list == self.list && !overwritten).then(|| (decoded.shown.clone(), decoded.replacement.clone()))
     }
 
     /// the texture, when memory had nothing written over it since its bytes were last read, which then counts as checked in this list too
@@ -1649,7 +1665,7 @@ impl TextureCache {
             return None;
         }
         decoded.checked = (self.list, self.writes);
-        Some((decoded.texels.clone(), decoded.replacement.clone()))
+        Some((decoded.shown.clone(), decoded.replacement.clone()))
     }
 
     /// has memory watch the bytes the texture was just read from
@@ -1688,11 +1704,13 @@ impl TextureCache {
                 decoded.bytes.copy_from_slice(data);
                 decoded.texels = copy;
                 decoded.hash = hash;
+                let (recolor, texels) = (self.recolor.as_ref(), &decoded.texels);
+                decoded.shown = recolor.and_then(|recolor| recolor.apply(data, format, width, height, texels)).unwrap_or_else(|| texels.clone());
                 decoded.replacement = picture_for(self.pack.as_deref(), data, &decoded.texels, key, &mut self.rows);
             }
             if decoded.hash == hash {
                 decoded.checked = checked;
-                return (decoded.texels.clone(), decoded.replacement.clone());
+                return (decoded.shown.clone(), decoded.replacement.clone());
             }
         }
         let texels: Arc<[[u8; 4]]> = texture_levels(format, width, height, levels)
@@ -1709,12 +1727,13 @@ impl TextureCache {
             self.texels = 0;
         }
         let replacement = picture_for(self.pack.as_deref(), data, &texels, key, &mut self.rows);
-        let decoded = Decoded { hash, bytes: data.to_vec(), texels: texels.clone(), checked, replacement: replacement.clone(), watch: None };
+        let shown = self.shown(data, key, &texels);
+        let decoded = Decoded { hash, bytes: data.to_vec(), texels, shown: shown.clone(), checked, replacement: replacement.clone(), watch: None };
         if let Some(old) = self.entries.insert(key, decoded) {
             self.texels -= old.texels.len();
         }
         self.texels += count;
-        (texels, replacement)
+        (shown, replacement)
     }
 }
 
@@ -1736,7 +1755,7 @@ fn picture_for(
 }
 
 /// a quick hash of a texture's bytes, to notice when they change, four running hashes side by side so the CPU works on them at once
-fn fingerprint(bytes: &[u8]) -> u64 {
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517C_C1B7_2722_0A95;
     let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
     let mut lanes = [bytes.len() as u64, 1, 2, 3];

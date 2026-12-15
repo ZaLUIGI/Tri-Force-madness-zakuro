@@ -14,6 +14,7 @@ mod interpolation;
 pub mod lighting;
 pub mod pack;
 pub mod raster;
+pub mod recolor;
 pub mod registers;
 pub mod renderer;
 pub mod shader;
@@ -690,6 +691,11 @@ impl Gpu {
         let drawn = pack.is_some();
         self.resources.textures.set_pack(pack);
         drawn
+    }
+
+    /// draws the known copies of pictures in their slots' colours, on either renderer, or as the title has them
+    pub fn set_recolor(&mut self, recolor: Option<std::sync::Arc<recolor::Recolor>>) {
+        self.resources.textures.set_recolor(recolor);
     }
 
     /// is the 3D drawn on the host's GPU (enable_hardware_renderer worked) instead of in software
