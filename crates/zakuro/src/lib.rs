@@ -11,6 +11,7 @@ mod library;
 mod menus;
 mod microphone;
 mod present;
+mod program_code;
 mod pro_controller;
 mod recompile;
 mod report;
@@ -45,6 +46,7 @@ pub use zakuro_core::recompiled::Linked;
 pub use egui;
 pub use zakuro_core::room;
 pub use zakuro_fs::Title;
+pub use program_code::Overrides;
 pub use zakuro_gpu::recolor;
 
 use crate::settings::Orientation;
@@ -104,6 +106,11 @@ pub trait GameOverlay {
     fn romfs_files(&self) -> Option<fn(&Title) -> Vec<(String, Vec<u8>)>> {
         None
     }
+
+    /// C the program wants recompiled into its game's library, replacing functions of the game's
+    fn overrides(&self) -> Option<Overrides> {
+        None
+    }
 }
 
 /// what a GameOverlay shows after a frame
@@ -152,6 +159,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         bring_saves(dir);
     }
 
+    let program_overrides = overlay.as_ref().and_then(|overlay| overlay.overrides());
     let mut app = App {
         keyboard: Keyboard::new(settings.keys.clone()),
         gamepads: gamepad::Gamepads::new(settings.pad.clone()),
@@ -166,7 +174,11 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         linked,
         overlay,
         overlay_corner: None,
-        library: Library::new(data_dir.clone()),
+        library: {
+            let mut library = Library::new(data_dir.clone());
+            library.overrides = program_overrides;
+            library
+        },
         data_dir,
         game: None,
         menus: {
@@ -828,6 +840,12 @@ impl App {
         config.romfs_files = self.overlay.as_ref().and_then(|overlay| overlay.romfs_files());
         let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
+        // the program's own C changed since the library was built, or it never had it
+        let without_program = system.recompiled.is_some()
+            && system.title.as_ref().zip(self.overlay.as_ref().and_then(|overlay| overlay.overrides())).is_some_and(|(title, overrides)| {
+                overrides.program_id == title.program_id()
+                    && zakuro_core::recompiled::installed(overrides.program_id).is_none_or(|library| !overrides.built_into(&library))
+            });
         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
         let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
         let smdh = system.title.as_ref().and_then(|title| title.exefs_file("icon")).and_then(library::Smdh::parse);
@@ -860,6 +878,7 @@ impl App {
                     game.name
                 )
             }),
+            (without_program && !outdated).then(|| format!("{} was recompiled without this version's changes to its code. Recompile it from the library to get them.", game.name)),
         ]
         .into_iter()
         .flatten()
@@ -1255,7 +1274,8 @@ impl App {
         // a scan may have taken it out of the library meanwhile
         if let Some(game) = self.library.games.iter().find(|game| game.path == wanted.path) {
             let update = game.update.as_ref().map(|update| update.path.as_path());
-            self.jobs.push(Job::start(&game.path, update, game.program_id, &game.name, self.data_dir.as_deref(), toolchain));
+            let overrides = self.overlay.as_ref().and_then(|overlay| overlay.overrides());
+            self.jobs.push(Job::start(&game.path, update, game.program_id, &game.name, self.data_dir.as_deref(), toolchain, overrides));
         }
     }
 

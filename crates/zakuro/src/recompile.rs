@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use recomp3ds::build::{self, Event};
 use recomp3ds::compile::Compiler;
 
+use crate::program_code::Overrides;
+
 /// the compiler a recompile uses, one that's there, or Zig, downloaded first into this tools folder
 #[derive(Debug, Clone, PartialEq)]
 pub enum Toolchain {
@@ -83,7 +85,8 @@ pub struct Job {
 impl Job {
     /// starts recompiling the game at rom w/ toolchain's compiler, w/ what its mods in data_dir change
     /// the compilers run below normal priority, so a game can be played meanwhile
-    pub fn start(rom: &Path, update: Option<&Path>, program_id: u64, name: &str, data_dir: Option<&Path>, toolchain: Toolchain) -> Job {
+    /// a game program's own C goes in w/ the game's code when it's for this game
+    pub fn start(rom: &Path, update: Option<&Path>, program_id: u64, name: &str, data_dir: Option<&Path>, toolchain: Toolchain, overrides: Option<Overrides>) -> Job {
         let first = if matches!(toolchain, Toolchain::Download(_)) { Stage::Downloading(0.0) } else { Stage::Generating };
         let state = Arc::new(Mutex::new(State { stage: first, finished_at: None }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -112,7 +115,8 @@ impl Job {
             };
             // a bug on the way fails this game and the ones waiting get their turn, instead of this one never ending
             let result = compiler.and_then(|compiler| {
-                let build = AssertUnwindSafe(|| recompile(&rom, update.as_deref(), program_id, &game, data_dir.as_deref(), compiler, &stop, &events));
+                let overrides = overrides.filter(|overrides| overrides.program_id == program_id);
+                let build = AssertUnwindSafe(|| recompile(&rom, update.as_deref(), program_id, &game, data_dir.as_deref(), compiler, overrides, &stop, &events));
                 std::panic::catch_unwind(build).unwrap_or_else(|_| Err("Zakuro hit a bug recompiling it, please report it".to_owned()))
             });
             if let Ok(mut state) = progress.lock() {
@@ -159,6 +163,7 @@ fn recompile(
     name: &str,
     data_dir: Option<&Path>,
     compiler: Compiler,
+    overrides: Option<Overrides>,
     cancel: &AtomicBool,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<PathBuf, String> {
@@ -173,7 +178,16 @@ fn recompile(
         );
         options.mods = recomp3ds::Mods { code: changes.code.as_deref(), exheader: changes.exheader.as_deref(), romfs: Some(&files) };
     }
-    build::build(rom, &options, events)
+    let folder = match overrides {
+        Some(overrides) => Some(overrides.write(&std::env::temp_dir().join("zakuro-program-code"))?),
+        None => None,
+    };
+    options.overrides = folder.as_deref();
+    let library = build::build(rom, &options, events)?;
+    if let Some(overrides) = overrides {
+        overrides.note_built(&library);
+    }
+    Ok(library)
 }
 
 /// what a game's mods change in what gets recompiled

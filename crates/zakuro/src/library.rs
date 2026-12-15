@@ -63,6 +63,8 @@ pub struct Library {
     pub changed: bool,
     /// where the games' mods folders are
     data_dir: Option<PathBuf>,
+    /// a game program's own C, a library built w/o it is outdated too
+    pub overrides: Option<crate::program_code::Overrides>,
 }
 
 impl Library {
@@ -120,8 +122,10 @@ impl Library {
         let recompiled: Vec<u64> = self.games.iter().filter(|game| game.recompiled).map(|game| game.program_id).collect();
         self.rebuilt.clear();
         let (send, receive) = channel();
+        let overrides = self.overrides;
         std::thread::spawn(move || {
-            let outdated = |id: &u64| zakuro_core::recompiled::installed(*id).is_some_and(|path| zakuro_core::recompiled::outdated(&path));
+            let without_program = |id: u64, path: &std::path::Path| overrides.is_some_and(|overrides| overrides.program_id == id && !overrides.built_into(path));
+            let outdated = |id: &u64| zakuro_core::recompiled::installed(*id).is_some_and(|path| zakuro_core::recompiled::outdated(&path) || without_program(*id, &path));
             let _ = send.send(recompiled.into_iter().filter(outdated).collect::<Vec<u64>>());
         });
         self.checking = Some(receive);
