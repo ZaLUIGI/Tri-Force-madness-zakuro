@@ -44,6 +44,8 @@ const MIN_RECEIVE_BUFFER: u32 = 0x5F4;
 const MAX_SEND: u32 = 0x5C6;
 /// beacons kept between scans, one per host
 const MAX_BEACONS: usize = 15;
+/// a beacon older than this is from a host that may be gone, newer ones stand in for what a scan would hear
+const BEACON_KEPT_NANOS: u64 = 1_000_000_000;
 const NINTENDO_OUI: [u8; 3] = [0x00, 0x1F, 0x32];
 /// the encrypted data of a beacon gets split between two tags past this
 const FIRST_TAG_DATA: usize = 0xFA;
@@ -186,6 +188,8 @@ struct Beacon {
     mac: Mac,
     channel: u8,
     frame: Vec<u8>,
+    /// when it came, in this console's ticks
+    heard: u64,
 }
 
 /// a title waiting on ConnectNetwork2 for the host to answer
@@ -305,6 +309,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     attributes &= !bits;
                 }
                 uds.network[0x16..0x18].copy_from_slice(&attributes.to_be_bytes());
+                log::debug!("uds: network attributes {attributes:04X} after {} {bits:04X}", if set { "setting" } else { "clearing" });
             }
             reply_result(system, buffer, command, 0);
         }
@@ -552,7 +557,6 @@ fn initialize(system: &mut System, node: Vec<u8>) -> ObjectId {
     uds.initialized = true;
     uds.status = Status { status: NOT_CONNECTED, ..Status::default() };
     uds.binds.clear();
-    uds.beacons.clear();
     event
 }
 
@@ -719,8 +723,10 @@ fn send_to(system: &mut System, to: u16, channel: u8, size: u32, flags: u8, poin
 
 /// writes the beacons heard since the last scan (of any host or of the one asked for) into the title's buffer
 fn scan(system: &mut System, pointer: u32, size: u32, wanted: Mac) {
+    let oldest = system.cpu.cycles.saturating_sub(nanos_to_ticks(BEACON_KEPT_NANOS));
     let uds = &mut system.services.uds;
     let mut taken = Vec::new();
+    uds.beacons.retain(|beacon| beacon.heard >= oldest);
     uds.beacons.retain(|beacon| {
         if wanted == BROADCAST || beacon.mac == wanted {
             taken.push((beacon.mac, beacon.channel, beacon.frame.clone()));
@@ -747,6 +753,7 @@ fn scan(system: &mut System, pointer: u32, size: u32, wanted: Mac) {
         count += 1;
     }
     let total = out.len() as u32;
+    log::debug!("uds: scan found {count} beacons");
     out[0..4].copy_from_slice(&size.to_le_bytes());
     out[4..8].copy_from_slice(&total.to_le_bytes());
     out[8..12].copy_from_slice(&count.to_le_bytes());
@@ -837,6 +844,8 @@ pub fn tick(system: &mut System) {
     for (from, body) in room.receive() {
         match postcard::from_bytes::<Wireless>(&body) {
             Ok(message) if message.download_play() => crate::services::dlp::take(system, from, message),
+            // the radio's listening in the scan that's bound to follow, so a beacon counts b4 the title starts wireless
+            Ok(message @ Wireless::Beacon { .. }) => take(system, from, message),
             Ok(message) if system.services.uds.initialized => take(system, from, message),
             Ok(_) => {}
             Err(error) => log::warn!("uds: {} sent something unreadable, {error}", mac_text(&from)),
@@ -877,7 +886,7 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
             if beacons.len() >= MAX_BEACONS {
                 beacons.pop_front();
             }
-            beacons.push_back(Beacon { mac: from, channel, frame });
+            beacons.push_back(Beacon { mac: from, channel, frame, heard: system.cpu.cycles });
         }
         Wireless::Join { network_id, spectator, passphrase, node } => {
             let uds = &system.services.uds;
