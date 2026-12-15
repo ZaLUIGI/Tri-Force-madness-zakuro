@@ -41,6 +41,7 @@ use settings::{CameraSource, MicrophoneSource, Renderer, Screens, Settings};
 
 pub use zakuro_core::memory::Memory;
 pub use zakuro_core::recompiled::Linked;
+pub use egui;
 pub use zakuro_core::room;
 pub use zakuro_gpu::recolor;
 
@@ -55,6 +56,14 @@ pub trait GameOverlay {
 
     /// called after each frame too, w/ the whole console, for what reaches past memory (its GPU, the room)
     fn console(&mut self, _system: &mut System) {}
+
+    /// the name of the program's own page in the pause menu, none for no page
+    fn menu_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// draws the program's page while it's open, closing it sets open to false
+    fn menu(&mut self, _ctx: &egui::Context, _open: &mut bool) {}
 }
 
 /// what a GameOverlay shows after a frame
@@ -1736,12 +1745,14 @@ impl App {
             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
         });
         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
+        let mut own_page = self.overlay.as_mut().filter(|_| game.is_some());
+        let page_name = own_page.as_ref().and_then(|overlay| overlay.menu_name().map(str::to_owned));
         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
         let mut actions = Vec::new();
         let overlay = gui.frame(window, |ui| {
             match &game {
                 Some((name, fps, recompiled)) => {
-                    actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref()));
+                    actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref(), page_name.as_deref()));
                     if let Some(text) = &corner {
                         menus::corner(ui.ctx(), text);
                     }
@@ -1756,6 +1767,9 @@ impl App {
             }
             if let Some(cheats) = &cheats {
                 actions.extend(menus.cheats(ui.ctx(), cheats));
+            }
+            if let Some(overlay) = own_page.as_mut().filter(|_| menus.own_page_open) {
+                overlay.menu(ui.ctx(), &mut menus.own_page_open);
             }
             if let Some(request) = &keyboard {
                 actions.extend(menus.keyboard(ui.ctx(), request));

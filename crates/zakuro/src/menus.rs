@@ -89,6 +89,8 @@ pub struct Menus {
     /// the multiplayer window, and the password typed in it
     pub multiplayer_open: bool,
     pub room_password: String,
+    /// the page the program built on Zakuro adds, see GameOverlay::menu
+    pub own_page_open: bool,
     /// the icons of the games offered for Download Play
     dlp_icons: HashMap<u64, egui::TextureHandle>,
     /// a report on the game, to copy from the message it goes w/, and from no other
@@ -396,6 +398,7 @@ impl Menus {
         jobs: &[Job],
         waiting: usize,
         saved: Option<&str>,
+        own_page: Option<&str>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         let ctx = ui.ctx().clone();
@@ -482,6 +485,9 @@ impl Menus {
                 }
                 if wide(ui, "Multiplayer") {
                     self.multiplayer_open = true;
+                }
+                if own_page.is_some_and(|name| wide(ui, name)) {
+                    self.own_page_open = true;
                 }
                 if ui
                     .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
