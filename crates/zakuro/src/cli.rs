@@ -38,6 +38,12 @@ pub struct Options {
     pub state_save: Option<String>,
     /// start the game from this state, booting as usual when it won't load
     pub state_load: Option<String>,
+    /// open a room on the settings' port and join it
+    pub room_host: bool,
+    /// join the room at this address
+    pub room: Option<String>,
+    /// this console's name, instead of the settings', which also gives it its own console id
+    pub nick: Option<String>,
 }
 
 const USAGE: &str = "\
@@ -76,6 +82,10 @@ options:
   --fast-forward <n>               fast forward at most n times the console's speed
   --state-save <file>              with --headless, save the state to file after the frames
   --state-load <file>              start the game from a state saved to file
+  --room-host                      open a room on the settings' port and join it
+  --room <host:port>               join the room at that address
+  --nick <name>                    this console's name and its own console id, so
+                                   several instances on one PC tell each other apart
   --data <dir>                     where saves live (default: the system's
                                    place for data, ~/.local/share/zakuro,
                                    ~/Library/Application Support/zakuro or
@@ -107,6 +117,9 @@ pub fn parse() -> Result<Options, String> {
         fast_forward: None,
         state_save: None,
         state_load: None,
+        room_host: false,
+        room: None,
+        nick: None,
     };
 
     let mut args = std::env::args().skip(1);
@@ -155,6 +168,9 @@ pub fn parse() -> Result<Options, String> {
             "--focus-pad" => options.focus_pad = true,
             "--state-save" => options.state_save = Some(args.next().ok_or("--state-save needs a file")?),
             "--state-load" => options.state_load = Some(args.next().ok_or("--state-load needs a file")?),
+            "--room-host" => options.room_host = true,
+            "--room" => options.room = Some(args.next().ok_or("--room needs an address")?),
+            "--nick" => options.nick = Some(args.next().ok_or("--nick needs a name")?),
             "--fast-forward" => {
                 let times = args.next().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n >= 2);
                 options.fast_forward = Some(times.ok_or("--fast-forward takes a speed of 2 or more")?);

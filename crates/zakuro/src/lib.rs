@@ -171,6 +171,11 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     if let Some(folder) = app.settings.games.clone() {
         app.library.scan(&folder);
     }
+    if app.options.room_host {
+        app.host_room();
+    } else if let Some(address) = app.options.room.clone() {
+        app.join_room(&address);
+    }
     app.audio = if app.options.mute {
         None
     } else {
@@ -653,7 +658,7 @@ impl App {
             resolution: settings.resolution,
             device: self.backend.as_ref().and_then(Backend::shared_device),
             username: self.nickname(),
-            console_id: settings.console_id,
+            console_id: self.console_id(),
             slider_3d: settings.slider_3d(),
             ..Config::default()
         }
@@ -1493,9 +1498,17 @@ impl App {
 
     /// the name the player goes by, the console's too
     fn nickname(&self) -> String {
-        match self.settings.nickname.trim() {
+        match self.options.nick.as_deref().unwrap_or(&self.settings.nickname).trim() {
             "" => "Player".into(),
             name => name.chars().take(10).collect(),
+        }
+    }
+
+    /// the settings' console id, or one hashed from --nick so instances on one PC differ the way the boot example's do
+    fn console_id(&self) -> u64 {
+        match &self.options.nick {
+            Some(nick) => nick.bytes().fold(0xCBF2_9CE4_8422_2325u64, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01B3)),
+            None => self.settings.console_id,
         }
     }
 
@@ -1584,7 +1597,7 @@ impl App {
 
     /// takes part in the Download Play offer at index, w/ the player's own copy of the child when the folder has one
     fn join_download_play(&mut self, index: usize) {
-        let node = zakuro_core::download_play::node(self.settings.console_id, &self.nickname());
+        let node = zakuro_core::download_play::node(self.console_id(), &self.nickname());
         let Some(guest) = &mut self.dlp_guest else { return };
         let Some(heard) = guest.offers().get(index) else { return };
         let (host, child) = (heard.host, heard.offer.child);
