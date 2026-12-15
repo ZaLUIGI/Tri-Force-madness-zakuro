@@ -148,6 +148,11 @@ fn main() {
     // refreshes that showed an in between picture, for frame interpolation
     let mut betweens = 0u64;
 
+    // ZAKURO_REALTIME=1 holds each frame to the console's refresh, so runs in a room keep in step like windowed ones
+    let realtime = std::env::var("ZAKURO_REALTIME").is_ok_and(|v| v == "1");
+    let frame_period = std::time::Duration::from_secs_f64(zakuro_core::CYCLES_PER_FRAME as f64 / 268_111_856.0);
+    let mut frame_due = std::time::Instant::now();
+
     // headless runs never press a button otherwise
     // so a title parked on an intro or "press start" screen (most titles, most of the time) sits there the whole run
     let mash_buttons = std::env::var("ZAKURO_MASH_BUTTONS").is_ok();
@@ -330,6 +335,12 @@ fn main() {
             }
         }
         frame_times.push(frame_start.elapsed());
+        if realtime {
+            frame_due += frame_period;
+            if let Some(early) = frame_due.checked_duration_since(std::time::Instant::now()) {
+                std::thread::sleep(early);
+            }
+        }
         // taken each frame like the app does, otherwise piled up samples cost every audio frame a move of the whole queue
         let sound = system.take_audio();
         if wav.is_some() {
