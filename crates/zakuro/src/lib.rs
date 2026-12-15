@@ -27,7 +27,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use zakuro_common::Screen;
-use zakuro_core::{loader, Config, FrameOutcome, System};
+pub use zakuro_core::System;
+use zakuro_core::{loader, Config, FrameOutcome};
 use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage};
 
 use gui::Gui;
@@ -40,6 +41,8 @@ use settings::{CameraSource, MicrophoneSource, Renderer, Screens, Settings};
 
 pub use zakuro_core::memory::Memory;
 pub use zakuro_core::recompiled::Linked;
+pub use zakuro_core::room;
+pub use zakuro_gpu::recolor;
 
 use crate::settings::Orientation;
 
@@ -49,6 +52,9 @@ use crate::settings::Orientation;
 pub trait GameOverlay {
     /// called after each frame the game runs, w/ its memory
     fn frame(&mut self, memory: &mut Memory) -> OverlayText;
+
+    /// called after each frame too, w/ the whole console, for what reaches past memory (its GPU, the room)
+    fn console(&mut self, _system: &mut System) {}
 }
 
 /// what a GameOverlay shows after a frame
@@ -1479,6 +1485,7 @@ impl App {
         // the overlay reads the game the program was built on, not another one its library opened
         let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
         if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
+            overlay.console(&mut game.system);
             let text = overlay.frame(&mut game.system.memory);
             self.overlay_corner = text.corner;
             if let Some(notice) = text.notice {
