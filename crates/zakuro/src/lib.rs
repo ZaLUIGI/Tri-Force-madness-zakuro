@@ -1632,7 +1632,8 @@ impl App {
     /// joins the room at address
     fn join_room(&mut self, address: &str) {
         let password = self.menus.room_password.clone();
-        match zakuro_core::room::Connection::join(address.trim(), &self.nickname(), &password) {
+        let build = self.overlay.as_ref().and_then(|overlay| overlay.build()).unwrap_or_else(|| format!("Zakuro {}", env!("CARGO_PKG_VERSION")));
+        match zakuro_core::room::Connection::join(address.trim(), &self.nickname(), &password, &build) {
             Ok(room) => {
                 self.room = Some(room);
                 self.link_room();
@@ -1794,7 +1795,13 @@ impl App {
             menus::RoomView {
                 name: connection.room().to_owned(),
                 download_play: self.dlp_guest.as_ref().map(|guest| download_play_view(guest, &members, &self.library)),
-                members: members.into_iter().map(|member| (member.nickname, member.game)).collect(),
+                members: members
+                    .into_iter()
+                    .map(|member| match member.away {
+                        true => (format!("{} (getting back)", member.nickname), member.game, None),
+                        false => (member.nickname, member.game, member.ping),
+                    })
+                    .collect(),
                 port: self.room_server.as_ref().map(|server| server.port()),
             }
         });

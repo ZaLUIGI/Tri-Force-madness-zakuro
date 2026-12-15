@@ -103,11 +103,20 @@ pub struct Menus {
     background: Background,
 }
 
+/// green while a ping plays fine, yellow when it starts to show, red past that
+pub fn ping_color(ping: u16) -> egui::Color32 {
+    match ping {
+        0..80 => egui::Color32::from_rgb(90, 200, 110),
+        80..160 => egui::Color32::from_rgb(230, 190, 60),
+        _ => egui::Color32::from_rgb(230, 80, 70),
+    }
+}
+
 /// the room the player is in, as the multiplayer window shows it
 pub struct RoomView {
     pub name: String,
-    /// each member's nickname and the game they play
-    pub members: Vec<(String, String)>,
+    /// each member's nickname, the game they play, and their ping to the room
+    pub members: Vec<(String, String, Option<u16>)>,
     /// the port of the room this program holds open, when it's its own
     pub port: Option<u16>,
     /// Download Play, while no game runs
@@ -594,11 +603,16 @@ impl Menus {
                         ui.label(format!("Open on port {port}. Others join with this computer's address and that port. Over the internet the router has to let that port through."));
                     }
                     ui.add_space(4.0);
-                    for (nickname, game) in &room.members {
-                        match game.is_empty() {
-                            true => ui.label(nickname),
-                            false => ui.label(format!("{nickname}, playing {game}")),
-                        };
+                    for (nickname, game, ping) in &room.members {
+                        ui.horizontal(|ui| {
+                            match game.is_empty() {
+                                true => ui.label(nickname),
+                                false => ui.label(format!("{nickname}, playing {game}")),
+                            };
+                            if let Some(ping) = ping {
+                                ui.label(RichText::new(format!("{ping} ms")).color(ping_color(*ping)));
+                            }
+                        });
                     }
                     ui.add_space(4.0);
                     let leave = if room.port.is_some() { "Close the room" } else { "Leave the room" };

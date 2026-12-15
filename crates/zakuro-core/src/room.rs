@@ -4,11 +4,11 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,54 @@ pub const BROADCAST: Mac = [0xFF; 6];
 /// the port a room listens on unless told otherwise
 pub const DEFAULT_PORT: u16 = 24873;
 /// rooms and members on another version don't meet
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// biggest message, a beacon or packet w/ room to spare
 const LARGEST: usize = 64 * 1024;
 /// how long joining waits for the room to answer
 const PATIENCE: Duration = Duration::from_secs(5);
+/// how often the room times its trip to each member
+const PING_EVERY: Duration = Duration::from_secs(1);
+/// a member's ping changing by less than this isn't worth telling everyone
+const PING_STEADY: u16 = 3;
+/// how long a member who lost the room keeps trying to get back, and the room keeps their seat for them
+const GRACE: Duration = Duration::from_secs(30);
+/// the most packets each side keeps to send again after losing the room, many seconds of a game's traffic
+const KEPT_MOST: usize = 4096;
+
+/// coming back to a seat: its MAC and key, and how many packets the member had from the room
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Rejoin {
+    mac: Mac,
+    key: u64,
+    received: u64,
+}
+
+/// packets sent, numbered from 1, the latest kept, to send again those the other side never got
+struct Sent<T> {
+    kept: VecDeque<(u64, T)>,
+    count: u64,
+}
+
+impl<T> Default for Sent<T> {
+    fn default() -> Sent<T> {
+        Sent { kept: VecDeque::new(), count: 0 }
+    }
+}
+
+impl<T: Clone> Sent<T> {
+    fn keep(&mut self, packet: T) {
+        self.count += 1;
+        if self.kept.len() >= KEPT_MOST {
+            self.kept.pop_front();
+        }
+        self.kept.push_back((self.count, packet));
+    }
+
+    /// those after the first received, oldest first
+    fn after(&self, received: u64) -> impl Iterator<Item = &T> {
+        self.kept.iter().filter(move |(number, _)| *number > received).map(|(_, packet)| packet)
+    }
+}
 
 /// someone in a room and the game they play
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,23 +76,36 @@ pub struct Member {
     pub game: String,
     /// what the member's program wants the others to know, a line of its own making
     pub note: String,
+    /// the time a message takes to the room and back, in milliseconds, none till it's timed
+    pub ping: Option<u16>,
+    /// lost the room and on their way back, their seat kept
+    pub away: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum ToRoom {
-    Hello { version: u32, nickname: String, password: String },
+    /// build names the program joining, everyone in a room has to run the same one
+    /// rejoin is a seat the member lost and comes back to
+    Hello { version: u32, nickname: String, password: String, build: String, rejoin: Option<Rejoin> },
     /// the game the member plays now, none when nothing
     Playing(String),
     Packet { to: Mac, body: Vec<u8> },
     Note(String),
+    /// the room's Ping sent back as it came
+    Pong(u64),
+    /// the member leaves on purpose, their seat isn't kept
+    Leave,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum FromRoom {
-    Welcome { mac: Mac, name: String },
+    /// key lets the member back into this seat if they lose the room; received counts the member's packets the room has
+    Welcome { mac: Mac, name: String, key: u64, received: u64 },
     Refused(String),
     Members(Vec<Member>),
     Packet { from: Mac, body: Vec<u8> },
+    /// when the room sent it, by its own clock, for the member to send right back
+    Ping(u64),
 }
 
 fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<()> {
@@ -83,22 +139,74 @@ struct Seats {
     name: String,
     password: String,
     most: usize,
-    /// the members and the stream each is written thru
-    taken: Vec<(Member, Arc<Mutex<TcpStream>>)>,
+    taken: Vec<Seat>,
     /// last part of the next MAC handed out
     next: u32,
+    /// what Ping and Pong count time from
+    started: Instant,
+    /// the build of the program the first member runs, the one everyone needs
+    build: Option<String>,
+}
+
+/// a member, the stream they're written thru, and since when they're gone, if they are
+struct Seat {
+    member: Member,
+    stream: Arc<Mutex<TcpStream>>,
+    key: u64,
+    away: Option<Instant>,
+    /// the packets the room sent them
+    sent: Sent<FromRoom>,
+    /// how many packets came from them
+    received: u64,
+}
+
+impl Seats {
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_micros() as u64
+    }
+
+    /// why someone can't take a seat, none when they can
+    fn refusal(&self, version: u32, nickname: &str, password: &str, build: &str) -> Option<String> {
+        if version != VERSION {
+            Some("the room is for another version of Zakuro".to_owned())
+        } else if !self.password.is_empty() && password != self.password {
+            Some("the password is wrong".to_owned())
+        } else if let Some(theirs) = self.build.as_ref().filter(|theirs| *theirs != build) {
+            Some(format!("the room plays on {theirs} and you have {build}, everyone needs the same"))
+        } else if self.taken.len() >= self.most {
+            Some("the room is full".to_owned())
+        } else if self.taken.iter().any(|seat| seat.member.nickname == nickname) {
+            Some("someone in the room has that nickname".to_owned())
+        } else {
+            None
+        }
+    }
+
+    /// lets go of seats kept longer than GRACE
+    fn let_go(&mut self) {
+        let before = self.taken.len();
+        self.taken.retain(|seat| seat.away.is_none_or(|since| since.elapsed() < GRACE));
+        if self.taken.len() != before {
+            self.announce();
+        }
+    }
+}
+
+/// a number no one guesses, for coming back to a seat
+fn seat_key() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now())
 }
 
 impl Seats {
     fn members(&self) -> Vec<Member> {
-        self.taken.iter().map(|(member, _)| member.clone()).collect()
+        self.taken.iter().map(|seat| seat.member.clone()).collect()
     }
 
-    /// tells everyone who's in the room
     fn announce(&self) {
         let members = FromRoom::Members(self.members());
-        for (_, stream) in &self.taken {
-            if let Ok(mut stream) = stream.lock() {
+        for seat in self.taken.iter().filter(|seat| seat.away.is_none()) {
+            if let Ok(mut stream) = seat.stream.lock() {
                 let _ = write(&mut *stream, &members);
             }
         }
@@ -118,6 +226,8 @@ impl Server {
             most: most.max(2),
             taken: Vec::new(),
             next: 1,
+            started: Instant::now(),
+            build: None,
         }));
         let (stopping, room) = (stop.clone(), seats.clone());
         std::thread::Builder::new().name("room".into()).spawn(move || {
@@ -137,6 +247,21 @@ impl Server {
                 }
             }
         })?;
+        let (stopping, room) = (stop.clone(), seats.clone());
+        std::thread::Builder::new().name("room pings".into()).spawn(move || {
+            while !stopping.load(Ordering::Relaxed) {
+                if let Ok(mut seats) = room.lock() {
+                    seats.let_go();
+                    let ping = FromRoom::Ping(seats.now());
+                    for seat in seats.taken.iter().filter(|seat| seat.away.is_none()) {
+                        if let Ok(mut stream) = seat.stream.lock() {
+                            let _ = write(&mut *stream, &ping);
+                        }
+                    }
+                }
+                std::thread::sleep(PING_EVERY);
+            }
+        })?;
         log::info!("room {name} open on port {port}");
         Ok(Server { port, stop, seats })
     }
@@ -154,8 +279,8 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(seats) = self.seats.lock() {
-            for (_, stream) in &seats.taken {
-                if let Ok(stream) = stream.lock() {
+            for seat in &seats.taken {
+                if let Ok(stream) = seat.stream.lock() {
                     let _ = stream.shutdown(Shutdown::Both);
                 }
             }
@@ -163,80 +288,108 @@ impl Drop for Server {
     }
 }
 
-/// a member's stay in the room, hello to leaving
+/// a member's stay in the room, hello to leaving or losing the room
 fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &AtomicBool) {
     // on windows a stream inherits the listener's nonblocking, the member would vanish at the first read w/ nothing to read yet
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(PATIENCE));
-    let Ok(ToRoom::Hello { version, nickname, password }) = read(&mut stream) else { return };
+    let Ok(ToRoom::Hello { version, nickname, password, build, rejoin }) = read(&mut stream) else { return };
     let _ = stream.set_read_timeout(None);
     let Ok(writer) = stream.try_clone() else { return };
     let writer = Arc::new(Mutex::new(writer));
     let mac = {
         let Ok(mut room) = seats.lock() else { return };
-        let refusal = if version != VERSION {
-            Some("the room is for another version of Zakuro".to_owned())
-        } else if !room.password.is_empty() && password != room.password {
-            Some("the password is wrong".to_owned())
-        } else if room.taken.len() >= room.most {
-            Some("the room is full".to_owned())
-        } else if room.taken.iter().any(|(member, _)| member.nickname == nickname) {
-            Some("someone in the room has that nickname".to_owned())
-        } else {
-            None
+        let back = rejoin.and_then(|rejoin| room.taken.iter().position(|seat| seat.member.mac == rejoin.mac && seat.key == rejoin.key));
+        if back.is_none() {
+            if let Some(reason) = room.refusal(version, &nickname, &password, &build) {
+                let _ = write(&mut stream, &FromRoom::Refused(reason));
+                return;
+            }
+        }
+        let (mac, key, received) = match back {
+            Some(index) => (room.taken[index].member.mac, room.taken[index].key, room.taken[index].received),
+            None => {
+                // locally administered addrs, Z and K, then the member's number
+                let number = room.next;
+                room.next += 1;
+                ([0x02, 0x5A, 0x4B, (number >> 16) as u8, (number >> 8) as u8, number as u8], seat_key(), 0)
+            }
         };
-        if let Some(reason) = refusal {
-            let _ = write(&mut stream, &FromRoom::Refused(reason));
+        if write(&mut stream, &FromRoom::Welcome { mac, name: room.name.clone(), key, received }).is_err() {
             return;
         }
-        // locally administered addrs, Z and K, then the member's number
-        let number = room.next;
-        room.next += 1;
-        let mac = [0x02, 0x5A, 0x4B, (number >> 16) as u8, (number >> 8) as u8, number as u8];
-        let welcome = FromRoom::Welcome { mac, name: room.name.clone() };
-        if write(&mut stream, &welcome).is_err() {
-            return;
+        match back {
+            Some(index) => {
+                let seat = &mut room.taken[index];
+                (seat.stream, seat.away, seat.member.away) = (writer.clone(), None, false);
+                // the game on the other end sees a gap and then all it missed, as over a slow connection
+                let received = rejoin.map_or(0, |rejoin| rejoin.received);
+                for packet in seat.sent.after(received) {
+                    let _ = write(&mut stream, packet);
+                }
+            }
+            None => {
+                room.build.get_or_insert(build);
+                let member = Member { nickname: nickname.clone(), mac, game: String::new(), note: String::new(), ping: None, away: false };
+                room.taken.push(Seat { member, stream: writer.clone(), key, away: None, sent: Sent::default(), received: 0 });
+            }
         }
-        room.taken.push((Member { nickname: nickname.clone(), mac, game: String::new(), note: String::new() }, writer));
         room.announce();
         mac
     };
-    log::info!("{nickname} joined the room from {address}");
-    while !stop.load(Ordering::Relaxed) {
+    log::info!("{nickname} {} the room from {address}", if rejoin.is_some() { "came back to" } else { "joined" });
+    let mut leaving = false;
+    while !stop.load(Ordering::Relaxed) && !leaving {
         let Ok(message) = read::<ToRoom>(&mut stream) else { break };
         let Ok(mut room) = seats.lock() else { break };
+        let Some(index) = room.taken.iter().position(|seat| seat.member.mac == mac) else { break };
         match message {
             ToRoom::Packet { to, body } => {
-                let packet = FromRoom::Packet { from: mac, body };
-                for (member, stream) in &room.taken {
-                    if member.mac != mac && (to == BROADCAST || member.mac == to) {
-                        if let Ok(mut stream) = stream.lock() {
+                room.taken[index].received += 1;
+                for seat in room.taken.iter_mut().filter(|seat| seat.member.mac != mac && (to == BROADCAST || seat.member.mac == to)) {
+                    let packet = FromRoom::Packet { from: mac, body: body.clone() };
+                    // a stream that broke loses what's in it, the member gets it again when back
+                    if seat.away.is_none() {
+                        if let Ok(mut stream) = seat.stream.lock() {
                             let _ = write(&mut *stream, &packet);
                         }
                     }
+                    seat.sent.keep(packet);
                 }
             }
             ToRoom::Playing(game) => {
-                if let Some((member, _)) = room.taken.iter_mut().find(|(member, _)| member.mac == mac) {
-                    member.game = game;
-                }
+                room.taken[index].member.game = game;
                 room.announce();
+            }
+            ToRoom::Pong(sent) => {
+                let trip = (room.now().saturating_sub(sent) / 1000).min(u16::MAX as u64) as u16;
+                let member = &mut room.taken[index].member;
+                if member.ping.is_none_or(|old| old.abs_diff(trip) >= PING_STEADY) {
+                    member.ping = Some(trip);
+                    room.announce();
+                }
             }
             ToRoom::Note(note) => {
-                if let Some((member, _)) = room.taken.iter_mut().find(|(member, _)| member.mac == mac) {
-                    member.note = note;
-                }
+                room.taken[index].member.note = note;
                 room.announce();
             }
+            ToRoom::Leave => leaving = true,
             ToRoom::Hello { .. } => {}
         }
     }
     if let Ok(mut room) = seats.lock() {
-        room.taken.retain(|(member, _)| member.mac != mac);
+        // a member who came back on another stream already sits there again
+        let still_mine = |seat: &Seat| seat.member.mac == mac && Arc::ptr_eq(&seat.stream, &writer);
+        if leaving || stop.load(Ordering::Relaxed) {
+            room.taken.retain(|seat| !still_mine(seat));
+            log::info!("{nickname} left the room");
+        } else if let Some(seat) = room.taken.iter_mut().find(|seat| still_mine(seat)) {
+            (seat.away, seat.member.away) = (Some(Instant::now()), true);
+            log::info!("{nickname} lost the room, their seat is kept for {} s", GRACE.as_secs());
+        }
         room.announce();
     }
-    log::info!("{nickname} left the room");
 }
 
 /// what the room connection and the console's side share
@@ -247,80 +400,164 @@ struct Shared {
     members: Mutex<Vec<Member>>,
     /// what came for the console and from whom, oldest first
     inbox: Mutex<VecDeque<(Mac, Vec<u8>)>>,
+    /// the stream to the room, none while getting back to it
+    stream: Mutex<Option<TcpStream>>,
+    /// this side leaves on purpose, it doesn't try to get back
+    leaving: AtomicBool,
+    /// the packets this side sent, and how many came, to make up for those a broken stream loses
+    sent: Mutex<Sent<ToRoom>>,
+    received: std::sync::atomic::AtomicU64,
 }
 
-/// this program in a room
-pub struct Connection {
-    stream: TcpStream,
-    outbox: Sender<ToRoom>,
-    shared: Arc<Shared>,
-}
-
-impl Connection {
-    /// joins the room at address (`host:port`) as nickname
-    pub fn join(address: &str, nickname: &str, password: &str) -> Result<Connection, String> {
-        let target = address
-            .to_socket_addrs()
-            .map_err(|error| format!("{address} is not an address, {error}"))?
-            .next()
-            .ok_or_else(|| format!("{address} is not an address"))?;
-        let mut stream = TcpStream::connect_timeout(&target, PATIENCE).map_err(|error| format!("could not reach {address}, {error}"))?;
-        let _ = stream.set_nodelay(true);
-        let hello = ToRoom::Hello { version: VERSION, nickname: nickname.to_owned(), password: password.to_owned() };
-        write(&mut stream, &hello).map_err(|error| format!("could not greet the room, {error}"))?;
-        stream.set_read_timeout(Some(PATIENCE)).map_err(|error| error.to_string())?;
-        let (mac, room) = match read::<FromRoom>(&mut stream) {
-            Ok(FromRoom::Welcome { mac, name }) => (mac, name),
-            Ok(FromRoom::Refused(reason)) => return Err(format!("the room turned you away, {reason}")),
-            Ok(_) => return Err("the room answered something else".into()),
-            Err(error) => return Err(format!("the room did not answer, {error}")),
-        };
-        stream.set_read_timeout(None).map_err(|error| error.to_string())?;
-        let shared = Arc::new(Shared {
+impl Shared {
+    fn new(mac: Mac, room: String, stream: Option<TcpStream>) -> Arc<Shared> {
+        Arc::new(Shared {
             mac,
             room,
             open: AtomicBool::new(true),
             members: Mutex::new(Vec::new()),
             inbox: Mutex::new(VecDeque::new()),
-        });
+            stream: Mutex::new(stream),
+            leaving: AtomicBool::new(false),
+            sent: Mutex::new(Sent::default()),
+            received: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn away(&self) -> bool {
+        !self.leaving.load(Ordering::Relaxed) && self.stream.lock().is_ok_and(|stream| stream.is_none())
+    }
+}
+
+/// why greeting a room didn't get this program in
+enum NoWelcome {
+    Unreachable(String),
+    TurnedAway(String),
+}
+
+/// the room's answer to a greeting: the stream, the MAC handed out, the room's name, the key back to the seat
+/// and how many of this side's packets the room has
+struct Welcomed {
+    stream: TcpStream,
+    mac: Mac,
+    room: String,
+    key: u64,
+    received: u64,
+}
+
+fn greet(target: &SocketAddr, hello: &ToRoom) -> Result<Welcomed, NoWelcome> {
+    let unreachable = |what: &str, error: std::io::Error| NoWelcome::Unreachable(format!("{what}, {error}"));
+    let mut stream = TcpStream::connect_timeout(target, PATIENCE).map_err(|error| unreachable(&format!("could not reach {target}"), error))?;
+    let _ = stream.set_nodelay(true);
+    write(&mut stream, hello).map_err(|error| unreachable("could not greet the room", error))?;
+    stream.set_read_timeout(Some(PATIENCE)).map_err(|error| unreachable("could not wait for the room", error))?;
+    let (mac, room, key, received) = match read::<FromRoom>(&mut stream) {
+        Ok(FromRoom::Welcome { mac, name, key, received }) => (mac, name, key, received),
+        Ok(FromRoom::Refused(reason)) => return Err(NoWelcome::TurnedAway(reason)),
+        Ok(_) => return Err(NoWelcome::Unreachable("the room answered something else".into())),
+        Err(error) => return Err(unreachable("the room did not answer", error)),
+    };
+    stream.set_read_timeout(None).map_err(|error| unreachable("could not wait for the room", error))?;
+    Ok(Welcomed { stream, mac, room, key, received })
+}
+
+/// tries to get back into the seat the room keeps, for as long as it keeps it, the stream when that worked
+fn come_back(target: &SocketAddr, hello: &ToRoom, key: u64, shared: &Shared) -> Option<TcpStream> {
+    if let Ok(mut stream) = shared.stream.lock() {
+        *stream = None;
+    }
+    log::warn!("lost the room, trying to get back");
+    let until = Instant::now() + GRACE;
+    while Instant::now() < until && !shared.leaving.load(Ordering::Relaxed) {
+        let rejoin = Rejoin { mac: shared.mac, key, received: shared.received.load(Ordering::Relaxed) };
+        let hello = match hello.clone() {
+            ToRoom::Hello { version, nickname, password, build, .. } => ToRoom::Hello { version, nickname, password, build, rejoin: Some(rejoin) },
+            other => other,
+        };
+        match greet(target, &hello) {
+            Ok(welcomed) if welcomed.mac == shared.mac => {
+                let mut current = shared.stream.lock().ok()?;
+                // what the broken stream lost goes first, then the sends that waited
+                let mut writer = &welcomed.stream;
+                for packet in shared.sent.lock().ok()?.after(welcomed.received) {
+                    let _ = write(&mut writer, packet);
+                }
+                *current = Some(welcomed.stream.try_clone().ok()?);
+                log::info!("back in the room");
+                return Some(welcomed.stream);
+            }
+            Ok(_) | Err(NoWelcome::TurnedAway(_)) => return None,
+            Err(NoWelcome::Unreachable(_)) => std::thread::sleep(PING_EVERY),
+        }
+    }
+    None
+}
+
+/// this program in a room
+pub struct Connection {
+    outbox: Sender<ToRoom>,
+    shared: Arc<Shared>,
+}
+
+impl Connection {
+    /// joins the room at address (`host:port`) as nickname, build naming this program, see ToRoom::Hello
+    pub fn join(address: &str, nickname: &str, password: &str, build: &str) -> Result<Connection, String> {
+        let target = address
+            .to_socket_addrs()
+            .map_err(|error| format!("{address} is not an address, {error}"))?
+            .next()
+            .ok_or_else(|| format!("{address} is not an address"))?;
+        let hello = ToRoom::Hello { version: VERSION, nickname: nickname.to_owned(), password: password.to_owned(), build: build.to_owned(), rejoin: None };
+        let Welcomed { stream, mac, room, key, .. } = greet(&target, &hello).map_err(|error| match error {
+            NoWelcome::Unreachable(reason) => reason,
+            NoWelcome::TurnedAway(reason) => format!("the room turned you away, {reason}"),
+        })?;
+        let shared = Shared::new(mac, room, Some(stream.try_clone().map_err(|error| error.to_string())?));
 
         // this side's sends go thru their own thread, the console never waits on the network
         let (outbox, outgoing) = channel::<ToRoom>();
-        let mut writer = stream.try_clone().map_err(|error| error.to_string())?;
         let sending = shared.clone();
         std::thread::Builder::new()
             .name("room sending".into())
             .spawn(move || {
                 for message in outgoing {
-                    if write(&mut writer, &message).is_err() {
-                        sending.open.store(false, Ordering::Relaxed);
-                        break;
+                    // while getting back to the room what's sent waits, the game sees lag rather than silence
+                    loop {
+                        let Ok(current) = sending.stream.lock() else { return };
+                        if let Some(mut stream) = current.as_ref() {
+                            let _ = write(&mut stream, &message);
+                            if matches!(message, ToRoom::Packet { .. }) {
+                                if let Ok(mut sent) = sending.sent.lock() {
+                                    sent.keep(message);
+                                }
+                            }
+                            break;
+                        }
+                        if !sending.open.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        drop(current);
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
             })
             .map_err(|error| error.to_string())?;
-        let mut reader = stream.try_clone().map_err(|error| error.to_string())?;
         let receiving = shared.clone();
+        let answering = outbox.clone();
         std::thread::Builder::new()
             .name("room receiving".into())
             .spawn(move || {
-                while let Ok(message) = read::<FromRoom>(&mut reader) {
-                    match message {
-                        FromRoom::Members(members) => {
-                            if let Ok(mut known) = receiving.members.lock() {
-                                *known = members;
-                            }
-                        }
-                        FromRoom::Packet { from, body } => {
-                            if let Ok(mut inbox) = receiving.inbox.lock() {
-                                // a console that stopped taking them doesn't pile them up forever
-                                if inbox.len() >= 4096 {
-                                    inbox.pop_front();
-                                }
-                                inbox.push_back((from, body));
-                            }
-                        }
-                        FromRoom::Welcome { .. } | FromRoom::Refused(_) => {}
+                let mut reader = stream;
+                loop {
+                    while let Ok(message) = read::<FromRoom>(&mut reader) {
+                        receive(&receiving, &answering, message);
+                    }
+                    if receiving.leaving.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match come_back(&target, &hello, key, &receiving) {
+                        Some(stream) => reader = stream,
+                        None => break,
                     }
                 }
                 receiving.open.store(false, Ordering::Relaxed);
@@ -328,7 +565,7 @@ impl Connection {
             })
             .map_err(|error| error.to_string())?;
         log::info!("joined the room {} as {nickname}", shared.room);
-        Ok(Connection { stream, outbox, shared })
+        Ok(Connection { outbox, shared })
     }
 
     /// the room's name
@@ -342,6 +579,11 @@ impl Connection {
 
     pub fn open(&self) -> bool {
         self.shared.open.load(Ordering::Relaxed)
+    }
+
+    /// lost the room and trying to get back to it
+    pub fn away(&self) -> bool {
+        self.shared.away()
     }
 
     pub fn members(&self) -> Vec<Member> {
@@ -362,10 +604,42 @@ impl Connection {
     }
 }
 
+/// what the room sent, handed to the console's side
+fn receive(shared: &Shared, answering: &Sender<ToRoom>, message: FromRoom) {
+    match message {
+        FromRoom::Members(members) => {
+            if let Ok(mut known) = shared.members.lock() {
+                *known = members;
+            }
+        }
+        FromRoom::Packet { from, body } => {
+            shared.received.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut inbox) = shared.inbox.lock() {
+                // a console that stopped taking them doesn't pile them up forever
+                if inbox.len() >= 4096 {
+                    inbox.pop_front();
+                }
+                inbox.push_back((from, body));
+            }
+        }
+        FromRoom::Ping(sent) => {
+            let _ = answering.send(ToRoom::Pong(sent));
+        }
+        FromRoom::Welcome { .. } | FromRoom::Refused(_) => {}
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.shared.leaving.store(true, Ordering::Relaxed);
         self.shared.open.store(false, Ordering::Relaxed);
-        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Ok(stream) = self.shared.stream.lock() {
+            if let Some(mut stream) = stream.as_ref() {
+                let _ = write(&mut stream, &ToRoom::Leave);
+                // closing both ways w/ unread data resets the stream, which can lose the Leave
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        }
     }
 }
 
@@ -384,6 +658,11 @@ impl Link {
     /// is the room still there
     pub fn open(&self) -> bool {
         self.shared.open.load(Ordering::Relaxed)
+    }
+
+    /// lost the room and trying to get back to it
+    pub fn away(&self) -> bool {
+        self.shared.away()
     }
 
     /// sends body to the member at the addr, or everyone
@@ -409,13 +688,10 @@ impl Link {
     /// a link w/ no room behind it, hands sends to the other end of the pair, for two consoles in one program
     pub fn pair() -> (Link, Link) {
         let make = |mac: Mac| {
-            Arc::new(Shared {
-                mac,
-                room: "pair".into(),
-                open: AtomicBool::new(true),
-                members: Mutex::new(Vec::new()),
-                inbox: Mutex::new(VecDeque::new()),
-            })
+            let shared = Shared::new(mac, "pair".into(), None);
+            // a pair has no stream to lose or get back
+            shared.leaving.store(true, Ordering::Relaxed);
+            shared
         };
         let (first, second) = (make([0x02, 0x5A, 0x4B, 0, 0, 1]), make([0x02, 0x5A, 0x4B, 0, 0, 2]));
         let carry = |from: Arc<Shared>, to: Arc<Shared>| {
@@ -448,10 +724,12 @@ mod tests {
     fn a_room_passes_packets_between_members() {
         let server = Server::start(0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
-        let first = Connection::join(&address, "first", "").unwrap();
-        let second = Connection::join(&address, "second", "").unwrap();
+        let first = Connection::join(&address, "first", "", "a").unwrap();
+        let second = Connection::join(&address, "second", "", "a").unwrap();
         assert_ne!(first.mac(), second.mac());
-        assert!(Connection::join(&address, "first", "").is_err(), "a nickname taken");
+        assert!(Connection::join(&address, "first", "", "a").is_err(), "a nickname taken");
+        let other = Connection::join(&address, "other", "", "b").err().unwrap_or_default();
+        assert!(other.contains("plays on a and you have b"), "another build is turned away: {other}");
 
         let (to_first, to_second) = (first.link(), second.link());
         to_first.send(second.mac(), b"hello".to_vec());
@@ -483,7 +761,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(to_second.members().iter().find(|member| member.mac == first.mac()).map(|member| member.note.as_str()), Some("green #FF8800"));
-        let late = Connection::join(&address, "late", "").unwrap();
+        let late = Connection::join(&address, "late", "", "a").unwrap();
         for _ in 0..200 {
             if late.members().len() == 3 {
                 break;
@@ -491,6 +769,53 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(late.members().iter().any(|member| member.note == "green #FF8800"), "a late joiner hears notes made b4 it came");
+        for _ in 0..400 {
+            if late.members().iter().all(|member| member.ping.is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(late.members().iter().all(|member| member.ping.is_some_and(|ping| ping < 1000)), "every member's trip gets timed");
+        // the room loses second, who gets back to the same seat and hears the others again
+        let lost = {
+            let seats = server.seats.lock().unwrap();
+            let seat = seats.taken.iter().find(|seat| seat.member.mac == second.mac()).unwrap();
+            let _ = seat.stream.lock().unwrap().shutdown(Shutdown::Both);
+            seat.stream.clone()
+        };
+        // sent while second is gone, each side's packets all get thru once it's back, in order
+        let numbered: Vec<Vec<u8>> = (0..50u8).map(|number| vec![number]).collect();
+        for packet in &numbered {
+            to_first.send(second.mac(), packet.clone());
+            to_second.send(first.mac(), packet.clone());
+        }
+        let back_on_another_stream = || {
+            let seats = server.seats.lock().unwrap();
+            seats.taken.iter().any(|seat| seat.member.mac == second.mac() && seat.away.is_none() && !Arc::ptr_eq(&seat.stream, &lost))
+        };
+        for _ in 0..400 {
+            if back_on_another_stream() && !second.away() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(second.open() && !second.away(), "second got back");
+        assert_eq!(server.members().len(), 3, "nobody left while second was away");
+        let gather = |link: &Link, from: Mac| {
+            let mut got = Vec::new();
+            for _ in 0..400 {
+                got.extend(link.receive().into_iter().filter(|(sender, _)| *sender == from).map(|(_, body)| body));
+                if got.len() >= numbered.len() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            got
+        };
+        assert_eq!(gather(&to_second, first.mac()), numbered, "what came for second while it was gone");
+        assert_eq!(gather(&to_first, second.mac()), numbered, "what second sent while it was gone");
+        to_first.send(second.mac(), b"again".to_vec());
+        assert_eq!(wait(&to_second), vec![(first.mac(), b"again".to_vec())]);
         drop(late);
         drop(second);
         for _ in 0..200 {

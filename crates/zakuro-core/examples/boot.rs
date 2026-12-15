@@ -99,7 +99,7 @@ fn main() {
     let address = std::env::var("ZAKURO_ROOM").ok().or_else(|| _server.as_ref().map(|server| format!("127.0.0.1:{}", server.port())));
     let _connection = address.map(|address| {
         let nickname = std::env::var("ZAKURO_NICK").unwrap_or_else(|_| format!("boot{}", std::process::id()));
-        let connection = zakuro_core::room::Connection::join(&address, &nickname, "").unwrap_or_else(|error| {
+        let connection = zakuro_core::room::Connection::join(&address, &nickname, "", env!("CARGO_PKG_VERSION")).unwrap_or_else(|error| {
             eprintln!("could not join the room at {address}: {error}");
             std::process::exit(1);
         });
