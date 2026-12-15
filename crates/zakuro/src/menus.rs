@@ -84,7 +84,7 @@ pub struct Menus {
     pub message: Option<String>,
     /// something to tell the user for a moment, over the game, and since when
     pub toast: Option<(String, std::time::Instant)>,
-    /// the slot states get saved to and loaded from, 1 to 9
+    /// the slot states get saved to and loaded from, 1 to 9, or 0, the one a game program saves to on its own
     pub slot: u8,
     /// the multiplayer window, and the password typed in it
     pub multiplayer_open: bool,
@@ -467,7 +467,11 @@ impl Menus {
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut self.slot).range(1..=9).prefix("Slot "));
+                    let slot = egui::DragValue::new(&mut self.slot).range(0..=9).custom_formatter(|slot, _| match slot as u8 {
+                        0 => "Auto slot".to_owned(),
+                        slot => format!("Slot {slot}"),
+                    });
+                    ui.add(slot);
                     ui.label(RichText::new(saved.unwrap_or("empty")).weak());
                 });
                 ui.horizontal(|ui| {

@@ -98,6 +98,8 @@ pub enum ScreenLayout {
     BottomOnly,
     /// the top screen big, the bottom one small at its lower right
     LargeTop,
+    /// the top screen alone, w/ the bottom one over its lower middle, for while a game wants it touched
+    TopWithBottomOver,
 }
 
 /// the orientation of both screens, north is up
@@ -160,7 +162,7 @@ impl ScreenLayout {
         match self {
             ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
-            ScreenLayout::TopOnly => (top_width, 240.0),
+            ScreenLayout::TopOnly | ScreenLayout::TopWithBottomOver => (top_width, 240.0),
             ScreenLayout::BottomOnly => (320.0, 240.0),
             ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
         }
@@ -173,6 +175,9 @@ pub const TOP_WIDTH: f32 = 400.0;
 
 /// the bottom screen's size next to the big top one, half the console's
 const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
+
+/// how big the bottom screen shows over the top one, against the top screen's scale
+const BOTTOM_OVER: f32 = 0.7;
 
 /// figures out where the screens go in a window, keeping the 3DS's aspect ratio (or the top screen top_w wide),
 /// rotating and centering them, scaled by a whole number when integer asks and the window has room
@@ -223,6 +228,15 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             })
         }
         ScreenLayout::TopOnly => None,
+        ScreenLayout::TopWithBottomOver => {
+            let small = if integer && scale * BOTTOM_OVER >= 1.0 { (scale * BOTTOM_OVER).floor() } else { scale * BOTTOM_OVER };
+            Some(Viewport {
+                x: ((top_w * scale - 320.0 * small) / 2.0).floor(),
+                y: 240.0 * scale - 240.0 * small,
+                width: 320.0 * small,
+                height: 240.0 * small,
+            })
+        }
         ScreenLayout::BottomOnly => Some(Viewport {
             x: 0.0,
             y: 0.0,
@@ -433,6 +447,7 @@ mod tests {
             (ScreenLayout::Stacked, (Some((100.0, 20.0, 800.0, 480.0)), Some((180.0, 500.0, 640.0, 480.0)))),
             (ScreenLayout::SideBySide, (Some((140.0, 380.0, 400.0, 240.0)), Some((540.0, 380.0, 320.0, 240.0)))),
             (ScreenLayout::LargeTop, (Some((220.0, 380.0, 400.0, 240.0)), Some((620.0, 500.0, 160.0, 120.0)))),
+            (ScreenLayout::TopWithBottomOver, (Some((100.0, 260.0, 800.0, 480.0)), Some((340.0, 500.0, 320.0, 240.0)))),
             (ScreenLayout::TopOnly, (Some((100.0, 260.0, 800.0, 480.0)), None)),
             (ScreenLayout::BottomOnly, (None, Some((20.0, 140.0, 960.0, 720.0)))),
         ] {

@@ -29,7 +29,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use zakuro_common::Screen;
 pub use zakuro_core::System;
 use zakuro_core::{loader, Config, FrameOutcome};
-use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage};
+use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage, ScreenLayout};
 
 use gui::Gui;
 use input::Keyboard;
@@ -59,6 +59,9 @@ pub trait GameOverlay {
     /// called after each frame too, w/ the whole console, for what reaches past memory (its GPU, the room)
     fn console(&mut self, _system: &mut System) {}
 
+    /// told before each frame how wide the top screen shows at its height of 240, past 400 for a game to draw wider
+    fn top_width(&mut self, _width: f32) {}
+
     /// the buttons the game gets this frame, given the player's, to press some for them; not while a replay plays
     fn input(&mut self, _memory: &mut Memory, input: InputState) -> InputState {
         input
@@ -66,6 +69,16 @@ pub trait GameOverlay {
 
     /// true runs the game fast forward, as holding Tab does
     fn turbo(&self) -> bool {
+        false
+    }
+
+    /// asked after each frame, some saves the state to the auto slot, 0, and shows the text
+    fn auto_save(&mut self) -> Option<String> {
+        None
+    }
+
+    /// true while the game waits for a touch, which brings the bottom screen up over the top one when only the top one shows
+    fn wants_bottom_screen(&self) -> bool {
         false
     }
 
@@ -144,6 +157,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         gamepads: gamepad::Gamepads::new(settings.pad.clone()),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
+        bottom_over: false,
         orientation: settings.orientation,
         top_shape: settings.top_shape,
         options,
@@ -472,6 +486,8 @@ struct App {
     scale: u32,
     /// how the screens are arranged
     layout: Screens,
+    /// the bottom screen shows over the top one, the top screen alone showing and the game wanting it touched
+    bottom_over: bool,
     orientation: Orientation,
     /// how wide the top screen shows
     top_shape: settings::TopShape,
@@ -602,7 +618,7 @@ impl ApplicationHandler for App {
         match backend {
             Ok((window, mut backend)) => {
                 log::info!("presenting with the {} backend", backend.name());
-                backend.set_layout(self.layout.screens());
+                backend.set_layout(self.shown_screens());
                 backend.set_orientation(self.orientation.screen_orientation());
                 backend.set_top_width(self.active.top_shape.width());
                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
@@ -988,7 +1004,7 @@ impl App {
     fn touch(&mut self) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
-        let (_, bottom) = layout(size.width, size.height, self.layout.screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+        let (_, bottom) = layout(size.width, size.height, self.shown_screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
         // w/ the top screen alone there's nothing to touch
         let Some(bottom) = bottom else {
             self.keyboard.touch(None);
@@ -1120,6 +1136,25 @@ impl App {
         }
     }
 
+    /// the screens as they show now, the bottom one over the top one while a game program wants it
+    fn shown_screens(&self) -> ScreenLayout {
+        match (self.layout, self.bottom_over) {
+            (Screens::TopOnly, true) => ScreenLayout::TopWithBottomOver,
+            (layout, _) => layout.screens(),
+        }
+    }
+
+    /// shows the bottom screen over the top one or not, the window keeping its size
+    fn show_bottom_over(&mut self, shown: bool) {
+        if shown != self.bottom_over {
+            self.bottom_over = shown;
+            let screens = self.shown_screens();
+            if let Some(backend) = &mut self.backend {
+                backend.set_layout(screens);
+            }
+        }
+    }
+
     /// puts the screens' arrangement and the window scale to use, sizing the window to them
     fn apply_layout(&mut self) {
         if let Some(backend) = &mut self.backend {
@@ -1133,8 +1168,9 @@ impl App {
             self.layout = self.active.layout;
             self.orientation = self.active.orientation;
             self.top_shape = self.active.top_shape;
+            let screens = self.shown_screens();
             if let Some(backend) = &mut self.backend {
-                backend.set_layout(self.layout.screens());
+                backend.set_layout(screens);
                 backend.set_orientation(self.orientation.screen_orientation());
             }
             // a full screen or maximized window keeps its size, resizing it would take it out of that, full screen fits it on leaving
@@ -1547,11 +1583,16 @@ impl App {
         }
         game.system.set_input(input);
         let outcome = game.system.run_frame();
+        let mut auto_save = None;
+        let mut bottom_over = false;
         if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
+            overlay.top_width(self.active.top_shape.width());
             overlay.console(&mut game.system);
             if overlay.open_menu() {
                 self.menus.own_page_open = true;
             }
+            auto_save = overlay.auto_save();
+            bottom_over = overlay.wants_bottom_screen();
             let text = overlay.frame(&mut game.system.memory);
             self.overlay_corner = text.corner;
             if let Some(notice) = text.notice {
@@ -1580,8 +1621,13 @@ impl App {
                 self.menus.report = Some((message.clone(), report::text(&game.name, &game.system)));
                 self.menus.message = Some(message);
                 self.back_to_library();
+                return;
             }
         }
+        if let Some(told) = auto_save {
+            self.save_state_to(0, Some(told));
+        }
+        self.show_bottom_over(bottom_over);
     }
 
     /// the name the player goes by, the console's too
@@ -1711,7 +1757,11 @@ impl App {
 
     /// saves the running game's state to the slot chosen
     fn save_state(&mut self) {
-        let slot = self.menus.slot;
+        self.save_state_to(self.menus.slot, None);
+    }
+
+    /// saves the running game's state to slot, telling the player told or that it's in that slot
+    fn save_state_to(&mut self, slot: u8, told: Option<String>) {
         let Some(path) = self.state_path(slot) else { return };
         let Some(game) = &mut self.game else { return };
         let started = Instant::now();
@@ -1725,7 +1775,7 @@ impl App {
         match saved {
             Ok(()) => {
                 log::info!("saved the state to {} in {:?}", path.display(), started.elapsed());
-                self.menus.toast = Some((format!("Saved to slot {slot}"), Instant::now()));
+                self.menus.toast = Some((told.unwrap_or_else(|| format!("Saved to slot {slot}")), Instant::now()));
             }
             Err(error) => self.menus.message = Some(format!("The state could not be saved, {error}")),
         }
