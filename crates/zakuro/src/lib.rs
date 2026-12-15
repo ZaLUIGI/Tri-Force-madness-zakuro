@@ -695,6 +695,7 @@ impl App {
     fn play(&mut self, path: &Path) -> Result<(), String> {
         // the old game and what it holds on the GPU go first, its sound too, and the overlay's line about it
         self.game = None;
+        self.show_icon(None);
         self.overlay_corner = None;
         if let Some(audio) = &self.audio {
             audio.clear();
@@ -749,13 +750,14 @@ impl App {
         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
         let in_software = system.config.hardware_renderer && !system.gpu.draws_on_gpu();
+        let smdh = system.title.as_ref().and_then(|title| title.exefs_file("icon")).and_then(library::Smdh::parse);
         let name = self
             .library
             .games
             .iter()
             .find(|game| game.path == path)
             .map(|game| game.name.clone())
-            .or_else(|| Some(library::Smdh::parse(system.title.as_ref()?.exefs_file("icon")?)?.name).filter(|name| !name.is_empty()))
+            .or_else(|| smdh.as_ref().map(|smdh| smdh.name.clone()).filter(|name| !name.is_empty()))
             .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
             .unwrap_or_default();
         let mut game = Running::new(system, path.to_owned(), name);
@@ -786,6 +788,7 @@ impl App {
             self.menus.message = Some(notes.join("\n\n"));
         }
         self.game = Some(game);
+        self.show_icon(smdh.as_ref().map(|smdh| smdh.icon.as_slice()));
         // the new game's cameras see what the settings say, and it plays in the room the player's in
         self.camera = None;
         self.apply_camera();
@@ -804,6 +807,7 @@ impl App {
 
     fn back_to_library(&mut self) {
         self.game = None;
+        self.show_icon(None);
         self.overlay_corner = None;
         if let Some(room) = &self.room {
             room.playing("");
@@ -816,6 +820,17 @@ impl App {
         // what the game had of its own goes w/ it
         self.active = self.settings.clone();
         self.apply_layout();
+    }
+
+    /// puts the game's icon, RGBA, on the window and in the taskbar, none puts back the usual one
+    fn show_icon(&self, rgba: Option<&[u8]>) {
+        let Some(window) = &self.window else { return };
+        let size = library::ICON_SIZE as u32;
+        let icon = || rgba.and_then(|rgba| winit::window::Icon::from_rgba(rgba.to_vec(), size, size).ok());
+        window.set_window_icon(icon());
+        // on Windows the window's icon is only the title bar's small one
+        #[cfg(windows)]
+        winit::platform::windows::WindowExtWindows::set_taskbar_icon(window, icon());
     }
 
     /// arranges the screens another way, for the running game alone when it has an arrangement of its own
