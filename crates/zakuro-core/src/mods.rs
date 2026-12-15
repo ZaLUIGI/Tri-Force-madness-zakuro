@@ -109,34 +109,32 @@ fn decompressed(bytes: Vec<u8>, title: &Title) -> Vec<u8> {
     lz77::decompress(&bytes).unwrap_or(bytes)
 }
 
-/// lays the title's mods over it, logging what they changed
-pub fn lay(title: &mut Title, data_dir: Option<&Path>) {
-    let Some(data_dir) = data_dir else {
-        return;
-    };
-    let dir = dir(data_dir, title.program_id());
-    if !dir.is_dir() {
+/// lays the title's mods over it, then the files the program gives (see Config::romfs_files), logging what they changed
+pub fn lay(title: &mut Title, data_dir: Option<&Path>, files: Vec<(String, Vec<u8>)>) {
+    let dir = data_dir.map(|data_dir| dir(data_dir, title.program_id())).filter(|dir| dir.is_dir());
+    if dir.is_none() && files.is_empty() {
         return;
     }
-    if let Some((_, exheader)) = exheader(title, data_dir) {
-        log::info!("mods: the game's exheader is {}", dir.join(EXHEADER).display());
+    let shown = dir.as_ref().map_or("the program".into(), |dir| dir.display().to_string());
+    if let Some((_, exheader)) = data_dir.filter(|_| dir.is_some()).and_then(|data_dir| exheader(title, data_dir)) {
+        log::info!("mods: the game's exheader is {shown}/{EXHEADER}");
         title.exheader = exheader;
     }
-    match title.lay_mods(&dir) {
+    match title.lay_mods_and_files(dir.as_deref(), files.clone()) {
         Ok(Some(changes)) => log::info!(
             "mods from {}: {} files replaced, {} added, {} patched, {} removed",
-            dir.display(),
+            shown,
             changes.replaced,
             changes.added,
             changes.patched,
             changes.removed
         ),
-        Ok(None) => log::info!("mods: {} changes nothing in the game's files", dir.display()),
-        Err(error) => log::warn!("mods: {} can't be laid over the game: {error}", dir.display()),
+        Ok(None) => log::info!("mods: {shown} changes nothing in the game's files"),
+        Err(error) => log::warn!("mods: {shown} can't be laid over the game: {error}"),
     }
     // and over the update's files, a game reads those besides its own
     if let Some(update) = title.update_mut() {
-        match update.title.lay_mods(&dir) {
+        match update.title.lay_mods_and_files(dir.as_deref(), files) {
             Ok(Some(changes)) => log::info!(
                 "mods over the update's files: {} replaced, {} added, {} patched, {} removed",
                 changes.replaced,
@@ -145,7 +143,7 @@ pub fn lay(title: &mut Title, data_dir: Option<&Path>) {
                 changes.removed
             ),
             Ok(None) => {}
-            Err(error) => log::warn!("mods: {} can't be laid over the update: {error}", dir.display()),
+            Err(error) => log::warn!("mods: {shown} can't be laid over the update: {error}"),
         }
     }
 }

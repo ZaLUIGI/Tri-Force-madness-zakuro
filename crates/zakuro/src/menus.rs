@@ -203,7 +203,7 @@ fn cover(area: Vec2, picture: [usize; 2]) -> egui::Rect {
 impl Menus {
     /// is something open that stops the game while it is
     pub fn over_game(&self) -> bool {
-        self.menu_open || self.settings_open || self.game_settings.is_some()
+        self.menu_open || self.settings_open || self.game_settings.is_some() || self.own_page_open
     }
 
     /// the library, filling the window, waiting are the games waiting for their turn to recompile

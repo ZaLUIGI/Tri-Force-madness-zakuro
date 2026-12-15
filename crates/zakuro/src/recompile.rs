@@ -200,7 +200,7 @@ impl Changes {
             .and_then(|data_dir| zakuro_core::mods::exheader(&title, data_dir))
             .map(|(bytes, _)| bytes)
             .or_else(|| updated.then(|| title.exheader_bytes().to_vec()));
-        zakuro_core::mods::lay(&mut title, data_dir);
+        zakuro_core::mods::lay(&mut title, data_dir, Vec::new());
         let code = match zakuro_core::mods::code(&title, data_dir) {
             Ok((code, modded)) => (modded || updated).then_some(code),
             Err(error) => {
@@ -366,7 +366,7 @@ mod tests {
         write(&mods.join("code.bin"), &[0xAA; 12]);
         let laid = || {
             let mut title = zakuro_fs::Title::load(&rom).unwrap();
-            zakuro_core::mods::lay(&mut title, Some(&data_dir));
+            zakuro_core::mods::lay(&mut title, Some(&data_dir), Vec::new());
             title.exheader.text.size
         };
         assert_eq!(laid(), 12);

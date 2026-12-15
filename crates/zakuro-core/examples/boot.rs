@@ -39,6 +39,7 @@ fn main() {
         // ZAKURO_UPDATE=file.cia runs the title w/ its update, ZAKURO_DLC=`a.cia:b.cia` w/ its DLC
         update: std::env::var_os("ZAKURO_UPDATE").map(Into::into),
         dlc: std::env::var_os("ZAKURO_DLC").map(|paths| std::env::split_paths(&paths).collect()).unwrap_or_default(),
+        romfs_files: None,
         // ZAKURO_DATA=dir keeps saves in dir/user and takes mods from dir/mods
         // w/o it, the cwd's user folder and no mods
         data_dir: std::env::var_os("ZAKURO_DATA").map(Into::into),

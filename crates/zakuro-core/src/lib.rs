@@ -58,6 +58,8 @@ pub struct Config {
     pub update: Option<std::path::PathBuf>,
     /// the title's DLC CIAs
     pub dlc: Vec<std::path::PathBuf>,
+    /// files a program built on Zakuro lays over the title's RomFS as it loads, from the title's own, see mods::lay
+    pub romfs_files: Option<fn(&zakuro_fs::Title) -> Vec<(String, Vec<u8>)>>,
     /// enhancements turned on, by name, per title id
     pub enhancements: std::collections::BTreeMap<u64, Vec<String>>,
     /// resolution multiplier for the host GPU
@@ -97,6 +99,7 @@ impl Default for Config {
             texture_packs: true,
             update: None,
             dlc: Vec::new(),
+            romfs_files: None,
             enhancements: std::collections::BTreeMap::new(),
             resolution: 1,
             device: None,

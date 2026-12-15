@@ -40,9 +40,11 @@ use recompile::{Job, Stage, Toolchain, Wanted};
 use settings::{CameraSource, MicrophoneSource, Renderer, Screens, Settings};
 
 pub use zakuro_core::memory::Memory;
+pub use zakuro_core::services::hid::{InputState, PadState};
 pub use zakuro_core::recompiled::Linked;
 pub use egui;
 pub use zakuro_core::room;
+pub use zakuro_fs::Title;
 pub use zakuro_gpu::recolor;
 
 use crate::settings::Orientation;
@@ -57,6 +59,16 @@ pub trait GameOverlay {
     /// called after each frame too, w/ the whole console, for what reaches past memory (its GPU, the room)
     fn console(&mut self, _system: &mut System) {}
 
+    /// the buttons the game gets this frame, given the player's, to press some for them; not while a replay plays
+    fn input(&mut self, _memory: &mut Memory, input: InputState) -> InputState {
+        input
+    }
+
+    /// true runs the game fast forward, as holding Tab does
+    fn turbo(&self) -> bool {
+        false
+    }
+
     /// the name of the program's own page in the pause menu, none for no page
     fn menu_name(&self) -> Option<&str> {
         None
@@ -64,6 +76,21 @@ pub trait GameOverlay {
 
     /// draws the program's page while it's open, closing it sets open to false
     fn menu(&mut self, _ctx: &egui::Context, _open: &mut bool) {}
+
+    /// asked after each frame, true opens the program's page over the game, which waits while it's open
+    fn open_menu(&mut self) -> bool {
+        false
+    }
+
+    /// the program's build, which everyone in a room has to share, Zakuro's version when none
+    fn build(&self) -> Option<String> {
+        None
+    }
+
+    /// files to lay over the game's RomFS as it loads, made from the game's own, see zakuro_core::Config::romfs_files
+    fn romfs_files(&self) -> Option<fn(&Title) -> Vec<(String, Vec<u8>)>> {
+        None
+    }
 }
 
 /// what a GameOverlay shows after a frame
@@ -761,6 +788,7 @@ impl App {
             }
             None => None,
         };
+        config.romfs_files = self.overlay.as_ref().and_then(|overlay| overlay.romfs_files());
         let system = loader::load(path, config).map_err(|error| format!("could not open {}, {error}", path.display()))?;
         let outdated = system.recompiled.as_ref().is_some_and(|code| code.outdated());
         // the settings ask for the 3D on the GPU but Vulkan didn't start, only the log said so while the game ran slow
@@ -1392,7 +1420,8 @@ impl App {
         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
         let pad = self.focused || !self.options.focus_pad;
-        let fast = playing && (self.fast_forward_key || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
+        let turbo = self.overlay.as_ref().is_some_and(|overlay| overlay.turbo());
+        let fast = playing && (self.fast_forward_key || turbo || (pad && trigger.is_some_and(|trigger| self.gamepads.holding(trigger))));
         if fast {
             // the output waits out fast forward instead of running dry
             if let Some(audio) = &self.audio {
@@ -1479,11 +1508,17 @@ impl App {
     /// runs one frame of the game
     fn emulate(&mut self) {
         let Some(game) = &mut self.game else { return };
+        // the overlay reads the game the program was built on, not another one its library opened
+        let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
         let input = match &mut game.replay {
             Some(replay) => replay.input(game.frame),
             // with --focus-pad, a window in front of the game keeps the controller
             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
             None => self.gamepads.apply(self.keyboard.state()),
+        };
+        let input = match self.overlay.as_mut().filter(|_| ours && game.replay.is_none()) {
+            Some(overlay) => overlay.input(&mut game.system.memory, input),
+            None => input,
         };
         game.frame += 1;
         if let Some(recorder) = &mut game.recorder {
@@ -1491,10 +1526,11 @@ impl App {
         }
         game.system.set_input(input);
         let outcome = game.system.run_frame();
-        // the overlay reads the game the program was built on, not another one its library opened
-        let ours = self.linked.as_ref().is_none_or(|linked| game.system.title.as_ref().is_some_and(|title| title.program_id() == linked.program_id()));
         if let Some(overlay) = self.overlay.as_mut().filter(|_| ours) {
             overlay.console(&mut game.system);
+            if overlay.open_menu() {
+                self.menus.own_page_open = true;
+            }
             let text = overlay.frame(&mut game.system.memory);
             self.overlay_corner = text.corner;
             if let Some(notice) = text.notice {

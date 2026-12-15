@@ -298,10 +298,15 @@ impl Title {
 
     /// lays the mod in dir over the RomFS, returns what it changed if it changed anything
     pub fn lay_mods(&mut self, dir: &Path) -> Result<Option<layered::Changes>, FsError> {
+        self.lay_mods_and_files(Some(dir), Vec::new())
+    }
+
+    /// lays the mod in dir, if any, then files from memory over the RomFS, see Layered::with_files
+    pub fn lay_mods_and_files(&mut self, dir: Option<&Path>, files: Vec<(String, Vec<u8>)>) -> Result<Option<layered::Changes>, FsError> {
         let Some(romfs) = &self.romfs else {
             return Ok(None);
         };
-        let layered = layered::Layered::new(romfs, self.image.data(), dir)?;
+        let layered = layered::Layered::with_files(romfs, self.image.data(), dir, files)?;
         let changes = layered.as_ref().map(|layered| layered.changes);
         self.layered = layered.map(std::sync::Arc::new);
         Ok(changes)

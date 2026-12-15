@@ -61,16 +61,27 @@ impl std::fmt::Debug for Layered {
 impl Layered {
     /// romfs, a RomFS in image, w/ the mod in dir over it, None when the mod changes nothing in it
     pub fn new(romfs: &RomFs, image: &[u8], dir: &Path) -> Result<Option<Layered>, FsError> {
+        Layered::with_files(romfs, image, Some(dir), Vec::new())
+    }
+
+    /// like new, then w/ files (a path from the RomFS's root, / separated, and the bytes) over the mod's,
+    /// for a program that makes its changes as the game starts
+    pub fn with_files(romfs: &RomFs, image: &[u8], dir: Option<&Path>, files: Vec<(String, Vec<u8>)>) -> Result<Option<Layered>, FsError> {
         let mut tree = Tree::read(romfs)?;
         let content = tree.content();
         let mut changes = Changes::default();
-        let files = dir.join("romfs");
-        if files.is_dir() {
-            tree.lay(&files, content, &mut changes)?;
+        if let Some(dir) = dir {
+            let files = dir.join("romfs");
+            if files.is_dir() {
+                tree.lay(&files, content, &mut changes)?;
+            }
+            let patches = dir.join("romfs_ext");
+            if patches.is_dir() {
+                tree.patch(&patches, content, (romfs, image), &mut changes)?;
+            }
         }
-        let patches = dir.join("romfs_ext");
-        if patches.is_dir() {
-            tree.patch(&patches, content, (romfs, image), &mut changes)?;
+        for (path, data) in files {
+            tree.put(&path, data, content, &mut changes);
         }
         if !changes.any() {
             return Ok(None);
@@ -257,6 +268,38 @@ impl Tree {
             }
         }
         Ok(())
+    }
+
+    /// a file from memory at path under the dir at, in place of the game's or added
+    fn put(&mut self, path: &str, data: Vec<u8>, at: usize, changes: &mut Changes) {
+        let mut names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
+        let Some(name) = names.pop() else { return };
+        let mut parent = at;
+        for dir_name in names {
+            parent = match self.find_dir(parent, dir_name) {
+                Some(child) => child,
+                None => {
+                    let child = self.dirs.len();
+                    self.dirs.push(dir(dir_name.to_owned(), parent));
+                    self.dirs[parent].children.push(child);
+                    child
+                }
+            };
+        }
+        let size = data.len() as u64;
+        match self.find_file(parent, name) {
+            Some(leaf) => {
+                self.leaves[leaf].size = size;
+                self.leaves[leaf].modded = Some(Source::Memory(data));
+                changes.replaced += 1;
+            }
+            None => {
+                let leaf = self.leaves.len();
+                self.leaves.push(Leaf { name: name.to_owned(), size, game: None, modded: Some(Source::Memory(data)) });
+                self.dirs[parent].files.push(leaf);
+                changes.added += 1;
+            }
+        }
     }
 
     /// the patches and stubs in host, for the files of the dir at

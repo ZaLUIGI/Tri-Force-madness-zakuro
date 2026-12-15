@@ -63,7 +63,8 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     let mut title = Title::load(path)?;
     log::info!("loaded {}", title.describe());
     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
-    crate::mods::lay(&mut title, config.data_dir.as_deref());
+    let files = config.romfs_files.map(|files| files(&title)).unwrap_or_default();
+    crate::mods::lay(&mut title, config.data_dir.as_deref(), files);
     let dlc = load_dlc(&title, &config.dlc);
 
     let exheader = &title.exheader;
