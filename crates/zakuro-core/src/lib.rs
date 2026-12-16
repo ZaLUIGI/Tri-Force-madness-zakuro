@@ -14,7 +14,7 @@ pub mod memory;
 pub mod microphone;
 pub mod mods;
 pub mod replay;
-pub mod room;
+pub use zakuro_room as room;
 pub mod recompiled;
 pub mod services;
 pub mod state;

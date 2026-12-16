@@ -587,10 +587,8 @@ pub struct Settings {
     pub nickname: String,
     /// the number that tells this console apart over local wireless, made once
     pub console_id: u64,
-    /// the room last joined, and the one opened, its name and port
-    pub room_address: String,
-    pub room_name: String,
-    pub room_port: u16,
+    /// `host:port` of the room server rooms open on, empty for the one the program was built w/
+    pub room_server: String,
 }
 
 impl Default for Settings {
@@ -627,9 +625,7 @@ impl Default for Settings {
             microphone: MicrophoneSource::Nothing,
             nickname: String::new(),
             console_id: 0,
-            room_address: String::new(),
-            room_name: String::new(),
-            room_port: zakuro_core::room::DEFAULT_PORT,
+            room_server: String::new(),
         }
     }
 }

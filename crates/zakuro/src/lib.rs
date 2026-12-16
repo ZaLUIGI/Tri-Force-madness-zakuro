@@ -120,7 +120,7 @@ pub trait GameOverlay {
     /// told the game's file as it starts
     fn game_file(&mut self, _path: &Path) {}
 
-    /// told where a friend would join the room the player just joined, none when they leave it
+    /// told how a friend would come into the room the player just joined, none when they leave it
     fn room_joined(&mut self, _invite: Option<RoomInvite>) {}
 
     /// asked between frames, even w/ no game running, a room to join in place of the one the player's in
@@ -129,13 +129,12 @@ pub trait GameOverlay {
     }
 }
 
-/// a room as a friend joins it
+/// a room as a friend comes into it, on the room server they have set
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomInvite {
-    /// `host:port`, this computer's address on its network when the room is here
-    pub address: String,
-    pub password: String,
-    /// the room is this program's own, opened by the player
+    /// the room's code, see zakuro_core::room::code
+    pub code: String,
+    /// the player opened the room, they let friends in
     pub hosting: bool,
 }
 
@@ -175,27 +174,24 @@ pub fn run(linked: Option<Linked>) {
     run_with(linked, None)
 }
 
-/// holds a room open until the program is closed, saying who comes and goes
+/// is a room server until the program is closed, saying how many rooms are open
 fn serve_room(port: u16) {
-    let server = match zakuro_core::room::Server::start(port, "Room server", "", 16) {
+    let server = match zakuro_core::room::Server::start(port, zakuro_core::room::Limits::default(), None) {
         Ok(server) => server,
         Err(error) => {
-            eprintln!("zakuro: the room could not be opened on port {port}, {error}");
+            eprintln!("zakuro: the room server could not be opened on port {port}, {error}");
             std::process::exit(1);
         }
     };
     let port = server.port();
-    println!("The room is open on port {port}. Keep this window open while you play.");
-    if let Some(address) = server.address() {
-        println!("Players on this network join with {address}.");
-    }
-    println!("Over the internet they join with this computer's public address and port {port}, once the router lets that port through.");
-    let mut members = Vec::new();
+    println!("The room server is open on port {port}. Keep this window open while you play.");
+    println!("Players set this computer's address and port {port} as their room server, and the router has to let that port through for those outside this network.");
+    let mut shown = String::new();
     loop {
-        let now: Vec<String> = server.members().into_iter().map(|member| member.nickname).collect();
-        if now != members {
-            println!("In the room: {}", if now.is_empty() { "nobody".to_owned() } else { now.join(", ") });
-            members = now;
+        let status: String = server.status().lines().take(2).collect::<Vec<_>>().join(", ");
+        if status != shown {
+            println!("{status}");
+            shown = status;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -288,7 +284,6 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         camera: None,
         microphone: None,
         blowing: std::sync::Arc::default(),
-        room_server: None,
         room: None,
         dlp_guest: None,
         dlp_own: None,
@@ -323,9 +318,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         app.library.scan(&folder);
     }
     if app.options.room_host {
-        app.host_room();
-    } else if let Some(address) = app.options.room.clone() {
-        app.join_room(&address);
+        app.open_room();
+    } else if let Some(code) = app.options.room.clone() {
+        app.enter_room(&code);
     }
     app.audio = if app.options.mute {
         None
@@ -614,8 +609,6 @@ struct App {
     microphone: Option<MicrophoneSource>,
     /// set while the blowing key is held, the mic hears it
     blowing: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// the room this program holds open, and the one it's in
-    room_server: Option<zakuro_core::room::Server>,
     room: Option<zakuro_core::room::Connection>,
     /// Download Play as a guest, while in a room w/ no game running
     dlp_guest: Option<zakuro_core::download_play::Guest>,
@@ -1438,10 +1431,15 @@ impl App {
             }
             Action::SaveState => self.save_state(),
             Action::LoadState => self.load_state(),
-            Action::HostRoom => self.host_room(),
+            Action::HostRoom => self.open_room(),
             Action::JoinRoom => {
-                let address = self.settings.room_address.clone();
-                self.join_room(&address);
+                let code = self.menus.room_code.clone();
+                self.enter_room(&code);
+            }
+            Action::SendAway(mac) => {
+                if let Some(room) = &self.room {
+                    room.send_away(mac);
+                }
             }
             Action::LeaveRoom => self.leave_room(),
             Action::DlpJoin(index) => self.join_download_play(index),
@@ -1579,8 +1577,10 @@ impl App {
                 window.focus_window();
             }
             self.leave_room();
-            self.menus.room_password = invite.password;
-            self.join_room(&invite.address);
+            self.enter_room(&invite.code);
+        }
+        if let Some(notice) = self.room.as_ref().and_then(|room| room.notices().pop()) {
+            self.menus.toast = Some((notice, Instant::now()));
         }
         self.download_play();
 
@@ -1769,57 +1769,52 @@ impl App {
         }
     }
 
-    /// opens a room on the port chosen, and joins it
-    fn host_room(&mut self) {
-        let name = match self.settings.room_name.trim() {
-            "" => format!("{}'s room", self.nickname()),
-            name => name.to_owned(),
+    /// the room server rooms open on: the one asked for, the one set, or the one the program was built with
+    fn room_server(&self) -> Option<String> {
+        let set = self.options.server.as_deref().unwrap_or(&self.settings.room_server).trim();
+        match set {
+            "" => option_env!("ZAKURO_ROOM_SERVER").map(str::to_owned),
+            set => Some(set.to_owned()),
+        }
+    }
+
+    fn build(&self) -> String {
+        self.overlay.as_ref().and_then(|overlay| overlay.build()).unwrap_or_else(|| format!("Zakuro {}", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// opens a room on the room server, w/ a code for friends to come in with
+    fn open_room(&mut self) {
+        let Some(server) = self.room_server() else {
+            self.menus.message = Some("Set a room server in the Multiplayer window first.".into());
+            return;
         };
-        let password = self.menus.room_password.clone();
-        match zakuro_core::room::Server::start(self.settings.room_port, &name, &password, 16) {
-            Ok(server) => {
-                let address = format!("127.0.0.1:{}", server.port());
-                self.room_server = Some(server);
-                self.join_room(&address);
-                if self.room.is_none() {
-                    self.room_server = None;
-                }
-            }
-            Err(error) => self.menus.message = Some(format!("The room could not be opened on port {}, {error}", self.settings.room_port)),
+        match zakuro_core::room::Connection::open_room(&server, &self.nickname(), &self.build()) {
+            Ok(room) => self.in_room(room),
+            Err(error) => self.menus.message = Some(format!("Could not open a room, {error}.")),
         }
     }
 
-    /// joins the room at address
-    fn join_room(&mut self, address: &str) {
-        let password = self.menus.room_password.clone();
-        let build = self.overlay.as_ref().and_then(|overlay| overlay.build()).unwrap_or_else(|| format!("Zakuro {}", env!("CARGO_PKG_VERSION")));
-        match zakuro_core::room::Connection::join(address.trim(), &self.nickname(), &password, &build) {
-            Ok(room) => {
-                self.room = Some(room);
-                self.link_room();
-                let invite = self.invite_address(address).map(|address| RoomInvite { address, password, hosting: self.room_server.is_some() });
-                if let Some(overlay) = &mut self.overlay {
-                    overlay.room_joined(invite);
-                }
-            }
-            Err(error) => self.menus.message = Some(format!("Could not join the room, {error}.")),
+    /// comes into the room w/ code, once its opener's program checks the code
+    fn enter_room(&mut self, code: &str) {
+        let Some(server) = self.room_server() else {
+            self.menus.message = Some("Set a room server in the Multiplayer window first.".into());
+            return;
+        };
+        match zakuro_core::room::Connection::enter(&server, code, &self.nickname(), &self.build()) {
+            Ok(room) => self.in_room(room),
+            Err(error) => self.menus.message = Some(format!("Could not come into the room, {error}.")),
         }
     }
 
-    /// where a friend joins the room joined at address: its name for this computer, when the room is here, is no use to them
-    fn invite_address(&self, address: &str) -> Option<String> {
-        use std::net::{SocketAddr, ToSocketAddrs};
-        if let Some(server) = &self.room_server {
-            return Some(server.address().unwrap_or_else(|| format!("127.0.0.1:{}", server.port())));
+    fn in_room(&mut self, room: zakuro_core::room::Connection) {
+        let invite = RoomInvite { code: room.code().to_owned(), hosting: room.opened() };
+        self.room = Some(room);
+        self.link_room();
+        if let Some(overlay) = &mut self.overlay {
+            overlay.room_joined(Some(invite));
         }
-        let target = address.trim().to_socket_addrs().ok()?.min_by_key(SocketAddr::is_ipv6)?;
-        if !target.ip().is_loopback() {
-            return Some(address.trim().to_owned());
-        }
-        Some(SocketAddr::new(zakuro_core::room::local_address()?, target.port()).to_string())
     }
 
-    /// leaves the room, and closes it when it's this program's
     fn leave_room(&mut self) {
         if self.room.is_some() {
             if let Some(overlay) = &mut self.overlay {
@@ -1828,7 +1823,6 @@ impl App {
         }
         self.dlp_guest = None;
         self.room = None;
-        self.room_server = None;
         if let Some(game) = &mut self.game {
             game.system.room = None;
         }
@@ -1980,17 +1974,19 @@ impl App {
         let room = self.room.as_ref().filter(|_| self.menus.multiplayer_open).map(|connection| {
             let members = connection.members();
             menus::RoomView {
-                name: connection.room().to_owned(),
+                code: connection.code().to_owned(),
+                opened: connection.opened(),
                 download_play: self.dlp_guest.as_ref().map(|guest| download_play_view(guest, &members, &self.library)),
                 members: members
                     .into_iter()
-                    .map(|member| match member.away {
-                        true => (format!("{} (getting back)", member.nickname), member.game, None),
-                        false => (member.nickname, member.game, member.ping),
+                    .map(|member| menus::MemberView {
+                        nickname: if member.away { format!("{} (getting back)", member.nickname) } else { member.nickname },
+                        game: member.game,
+                        ping: member.ping.filter(|_| !member.away),
+                        mac: member.mac,
+                        own: member.mac == connection.mac(),
                     })
                     .collect(),
-                port: self.room_server.as_ref().map(|server| server.port()),
-                address: self.room_server.as_ref().and_then(|server| server.address()),
             }
         });
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {

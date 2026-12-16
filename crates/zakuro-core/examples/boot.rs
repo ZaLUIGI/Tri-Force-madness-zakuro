@@ -89,22 +89,32 @@ fn main() {
     }
     let enhance_off_at: Option<u64> = std::env::var("ZAKURO_ENHANCE_OFF_AT").ok().and_then(|f| f.parse().ok());
 
-    // ZAKURO_ROOM_HOST=port opens a room and joins it, ZAKURO_ROOM=`host:port` joins one, as ZAKURO_NICK, for local wireless w/ another run
+    // ZAKURO_ROOM_HOST=port is a room server here too, ZAKURO_ROOM=open opens a room on ZAKURO_ROOM_SERVER or the one here and
+    // prints its code, ZAKURO_ROOM=code comes into that room, as ZAKURO_NICK, for local wireless w/ other runs
     let _server = std::env::var("ZAKURO_ROOM_HOST").ok().and_then(|port| port.parse().ok()).map(|port| {
-        zakuro_core::room::Server::start(port, "boot", "", 8).unwrap_or_else(|error| {
-            eprintln!("could not open a room on port {port}: {error}");
+        zakuro_core::room::Server::start(port, zakuro_core::room::Limits::default(), None).unwrap_or_else(|error| {
+            eprintln!("could not be a room server on port {port}: {error}");
             std::process::exit(1);
         })
     });
-    let address = std::env::var("ZAKURO_ROOM").ok().or_else(|| _server.as_ref().map(|server| format!("127.0.0.1:{}", server.port())));
-    let _connection = address.map(|address| {
+    let server = std::env::var("ZAKURO_ROOM_SERVER").ok().or_else(|| _server.as_ref().map(|server| format!("127.0.0.1:{}", server.port())));
+    let _connection = std::env::var("ZAKURO_ROOM").ok().map(|room| {
+        let server = server.clone().unwrap_or_else(|| {
+            eprintln!("ZAKURO_ROOM needs ZAKURO_ROOM_SERVER or ZAKURO_ROOM_HOST");
+            std::process::exit(1);
+        });
         let nickname = std::env::var("ZAKURO_NICK").unwrap_or_else(|_| format!("boot{}", std::process::id()));
-        let connection = zakuro_core::room::Connection::join(&address, &nickname, "", env!("CARGO_PKG_VERSION")).unwrap_or_else(|error| {
-            eprintln!("could not join the room at {address}: {error}");
+        let build = env!("CARGO_PKG_VERSION");
+        let connection = match room.as_str() {
+            "open" => zakuro_core::room::Connection::open_room(&server, &nickname, build),
+            code => zakuro_core::room::Connection::enter(&server, code, &nickname, build),
+        };
+        let connection = connection.unwrap_or_else(|error| {
+            eprintln!("could not get into the room: {error}");
             std::process::exit(1);
         });
         system.room = Some(connection.link());
-        println!("in the room at {address} as {nickname}");
+        println!("in the room {} as {nickname}", connection.code());
         connection
     });
 

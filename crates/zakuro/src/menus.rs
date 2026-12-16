@@ -36,10 +36,12 @@ pub enum Action {
     /// save the game's state to the chosen slot, or load it from there
     SaveState,
     LoadState,
-    /// open a room and join it, join someone else's, or leave the one joined
+    /// open a room, come into someone else's w/ its code, or leave the one joined
     HostRoom,
     JoinRoom,
     LeaveRoom,
+    /// send the member at that MAC out of the room the player opened
+    SendAway([u8; 6]),
     /// take part in the Download Play offer at this place in the list, or leave the one taken part in
     DlpJoin(usize),
     DlpLeave,
@@ -86,9 +88,9 @@ pub struct Menus {
     pub toast: Option<(String, std::time::Instant)>,
     /// the slot states get saved to and loaded from, 1 to 9, or 0, the one a game program saves to on its own
     pub slot: u8,
-    /// the multiplayer window, and the password typed in it
+    /// the multiplayer window, and the room code typed in it
     pub multiplayer_open: bool,
-    pub room_password: String,
+    pub room_code: String,
     /// the page the program built on Zakuro adds, see GameOverlay::menu
     pub own_page_open: bool,
     /// the icons of the games offered for Download Play
@@ -114,15 +116,24 @@ pub fn ping_color(ping: u16) -> egui::Color32 {
 
 /// the room the player is in, as the multiplayer window shows it
 pub struct RoomView {
-    pub name: String,
-    /// each member's nickname, the game they play, and their ping to the room
-    pub members: Vec<(String, String, Option<u16>)>,
-    /// the port of the room this program holds open, when it's its own
-    pub port: Option<u16>,
-    /// the address others on this network join that room with
-    pub address: Option<String>,
+    /// what friends come in with
+    pub code: String,
+    /// the player opened it, and can send others away
+    pub opened: bool,
+    pub members: Vec<MemberView>,
     /// Download Play, while no game runs
     pub download_play: Option<DlpView>,
+}
+
+pub struct MemberView {
+    pub nickname: String,
+    /// the game they play
+    pub game: String,
+    /// their trip to the room server and back
+    pub ping: Option<u16>,
+    pub mac: [u8; 6],
+    /// the player's own seat
+    pub own: bool,
 }
 
 /// the Download Play offers in the room, and where the guest is
@@ -592,8 +603,7 @@ impl Menus {
         let mut open = self.multiplayer_open;
         egui::Window::new("Multiplayer").open(&mut open).default_width(380.0).show(ctx, |ui| {
             ui.label(
-                RichText::new("Local wireless play with others goes through a room, which one of you opens and the others join over the network.")
-                    .weak(),
+                RichText::new("Local wireless play with others goes through a room. One of you opens it and gives the others its code.").weak(),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -604,30 +614,34 @@ impl Menus {
             ui.separator();
             match room {
                 Some(room) => {
-                    ui.label(RichText::new(format!("In the room {}", room.name)).strong());
-                    if let Some(port) = room.port {
-                        match &room.address {
-                            Some(address) => ui.label(format!(
-                                "Open on port {port}. Others on this network join with {address}. Over the internet they join with this computer's public address, once the router lets port {port} through."
-                            )),
-                            None => ui.label(format!("Open on port {port}. Others join with this computer's address and that port. Over the internet the router has to let that port through.")),
-                        };
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Room code");
+                        ui.label(RichText::new(&room.code).strong().monospace());
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(room.code.clone());
+                        }
+                    });
+                    match room.opened {
+                        true => ui.label(RichText::new("Friends come in with this code. Your game checks it, so only those you gave it to get in.").weak()),
+                        false => ui.label(RichText::new("Friends come in with this code, once the one who opened the room is here.").weak()),
+                    };
                     ui.add_space(4.0);
-                    for (nickname, game, ping) in &room.members {
+                    for member in &room.members {
                         ui.horizontal(|ui| {
-                            match game.is_empty() {
-                                true => ui.label(nickname),
-                                false => ui.label(format!("{nickname}, playing {game}")),
+                            match member.game.is_empty() {
+                                true => ui.label(&member.nickname),
+                                false => ui.label(format!("{}, playing {}", member.nickname, member.game)),
                             };
-                            if let Some(ping) = ping {
-                                ui.label(RichText::new(format!("{ping} ms")).color(ping_color(*ping)));
+                            if let Some(ping) = member.ping {
+                                ui.label(RichText::new(format!("{ping} ms")).color(ping_color(ping)));
+                            }
+                            if room.opened && !member.own && ui.small_button("Send away").clicked() {
+                                actions.push(Action::SendAway(member.mac));
                             }
                         });
                     }
                     ui.add_space(4.0);
-                    let leave = if room.port.is_some() { "Close the room" } else { "Leave the room" };
-                    if ui.button(leave).clicked() {
+                    if ui.button("Leave the room").clicked() {
                         actions.push(Action::LeaveRoom);
                     }
                     if let Some(download_play) = &room.download_play {
@@ -675,30 +689,25 @@ impl Menus {
                 None => {
                     ui.label(RichText::new("Join a room").strong());
                     ui.horizontal(|ui| {
-                        ui.label("Address");
-                        ui.add(egui::TextEdit::singleline(&mut settings.room_address).hint_text("192.168.0.10:24873"));
+                        ui.label("Code");
+                        ui.add(egui::TextEdit::singleline(&mut self.room_code).hint_text("GREEN-OWL-TIDE-42"));
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Password");
-                        ui.add(egui::TextEdit::singleline(&mut self.room_password).password(true).hint_text("none"));
-                    });
-                    if ui.add_enabled(!settings.room_address.trim().is_empty(), egui::Button::new("Join")).clicked() {
+                    if ui.add_enabled(!self.room_code.trim().is_empty(), egui::Button::new("Join")).clicked() {
                         actions.push(Action::JoinRoom);
                     }
                     ui.separator();
                     ui.label(RichText::new("Open a room").strong());
-                    ui.horizontal(|ui| {
-                        ui.label("Name");
-                        ui.add(egui::TextEdit::singleline(&mut settings.room_name).hint_text("Zakuro"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Port");
-                        ui.add(egui::DragValue::new(&mut settings.room_port).range(1024..=65535));
-                    });
-                    ui.label(RichText::new("The password above, when there is one, is the room's.").weak());
+                    ui.label(RichText::new("You get a code to give your friends.").weak());
                     if ui.button("Open").clicked() {
                         actions.push(Action::HostRoom);
                     }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Room server");
+                        let built_in = option_env!("ZAKURO_ROOM_SERVER").map_or("host:port", |_| "the usual one");
+                        ui.add(egui::TextEdit::singleline(&mut settings.room_server).hint_text(built_in))
+                            .on_hover_text("Where rooms open. Everyone in a room needs the same one.");
+                    });
                 }
             }
         });

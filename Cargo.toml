@@ -6,6 +6,7 @@ members = [
     "crates/zakuro-cpu",
     "crates/zakuro-gpu",
     "crates/zakuro-core",
+    "crates/zakuro-room",
     "crates/zakuro",
 ]
 
@@ -22,6 +23,7 @@ zakuro-fs     = { path = "crates/zakuro-fs" }
 zakuro-cpu    = { path = "crates/zakuro-cpu" }
 zakuro-gpu    = { path = "crates/zakuro-gpu" }
 zakuro-core   = { path = "crates/zakuro-core" }
+zakuro-room   = { path = "crates/zakuro-room" }
 
 log = "0.4"
 thiserror = "2"

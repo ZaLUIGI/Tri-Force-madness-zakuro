@@ -1,0 +1,216 @@
+use super::*;
+use crate::server::SEAT_GONE;
+
+fn server(limits: Limits) -> (Server, String) {
+    let server = Server::start(0, limits, None).unwrap();
+    let address = format!("127.0.0.1:{}", server.port());
+    (server, address)
+}
+
+/// waits up to two seconds for done
+fn soon(done: impl Fn() -> bool) -> bool {
+    for _ in 0..400 {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn wait(link: &Link) -> Vec<(Mac, Vec<u8>)> {
+    for _ in 0..400 {
+        let got = link.receive();
+        if !got.is_empty() {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Vec::new()
+}
+
+/// the code w/ one password word changed
+fn wrong(code: &str) -> String {
+    let parsed = Code::parse(code).unwrap();
+    Code { password: [parsed.password[0].wrapping_add(1), parsed.password[1]], ..parsed }.to_string()
+}
+
+#[test]
+fn members_come_in_with_the_code_and_hear_each_other() {
+    let (server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    assert!(host.opened());
+    assert!(Code::parse(host.code()).is_some(), "{}", host.code());
+    let guest = Connection::enter(&address, &host.code().to_lowercase(), "guest", "a").unwrap();
+    assert!(!guest.opened());
+    assert_ne!(host.mac(), guest.mac());
+    assert_eq!(guest.code(), host.code());
+
+    let (to_host, to_guest) = (host.link(), guest.link());
+    to_host.send(guest.mac(), b"hello".to_vec());
+    to_guest.send(BROADCAST, b"all".to_vec());
+    assert_eq!(wait(&to_guest), vec![(host.mac(), b"hello".to_vec())]);
+    assert_eq!(wait(&to_host), vec![(guest.mac(), b"all".to_vec())]);
+
+    to_host.note("green #FF8800");
+    assert!(soon(|| guest.members().iter().any(|member| member.note == "green #FF8800")));
+    assert!(soon(|| guest.members().iter().all(|member| member.ping.is_some_and(|ping| ping < 1000))), "every member's trip gets timed");
+    assert!(server.status().contains("rooms = 1\nmembers = 2\n"), "{}", server.status());
+}
+
+#[test]
+fn a_wrong_code_is_turned_away_and_the_opener_told() {
+    let (server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let refused = Connection::enter(&address, &wrong(host.code()), "guesser", "a").err().unwrap_or_default();
+    assert!(refused.contains("the code is wrong"), "{refused}");
+    assert!(soon(|| host.members().len() == 1), "the guesser has no seat left");
+    let notices = std::cell::RefCell::new(Vec::new());
+    assert!(soon(|| { notices.borrow_mut().extend(host.notices()); !notices.borrow().is_empty() }));
+    assert_eq!(notices.borrow().len(), 1);
+    assert!(host.notices().is_empty(), "a notice is told once");
+    assert_eq!(server.members().len(), 1);
+}
+
+#[test]
+fn rooms_turn_away_other_builds_and_taken_nicknames() {
+    let (_server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let other = Connection::enter(&address, host.code(), "other", "b").err().unwrap_or_default();
+    assert!(other.contains("plays on a and you have b"), "{other}");
+    let same = Connection::enter(&address, host.code(), "host", "a").err().unwrap_or_default();
+    assert!(same.contains("that nickname"), "{same}");
+    let unknown = Connection::enter(&address, "ACORN-APPLE-APPLE-00", "lost", "a").err().unwrap_or_default();
+    assert!(unknown.contains("no room has that code") || unknown.contains("the code is wrong"), "{unknown}");
+    assert!(Connection::enter(&address, "not a code", "lost", "a").is_err());
+}
+
+#[test]
+fn the_opener_sends_a_member_away() {
+    let (server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
+    guest.send_away(host.mac());
+    host.send_away(guest.mac());
+    assert!(soon(|| !guest.open()));
+    assert!(guest.sent_away().is_some_and(|reason| reason.contains("sent you away")));
+    assert!(host.open(), "only the opener sends members away");
+    assert!(soon(|| server.members().len() == 1));
+}
+
+#[test]
+fn a_member_who_loses_the_room_gets_back_and_hears_what_was_missed() {
+    let (server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
+    let (to_host, to_guest) = (host.link(), guest.link());
+    server.cut();
+    // sent while the room is lost, each side's packets all get thru once it's back, in order
+    let numbered: Vec<Vec<u8>> = (0..50u8).map(|number| vec![number]).collect();
+    for packet in &numbered {
+        to_host.send(guest.mac(), packet.clone());
+        to_guest.send(host.mac(), packet.clone());
+    }
+    assert!(soon(|| server.members().iter().all(|member| !member.away) && !host.away() && !guest.away()));
+    let gather = |link: &Link| {
+        let mut got = Vec::new();
+        for _ in 0..400 {
+            got.extend(link.receive().into_iter().map(|(_, body)| body));
+            if got.len() >= numbered.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        got
+    };
+    assert_eq!(gather(&to_guest), numbered);
+    assert_eq!(gather(&to_host), numbered);
+    assert_eq!(server.members().len(), 2);
+}
+
+#[test]
+fn an_address_gets_few_tries_a_minute() {
+    let (_server, address) = server(Limits { tries_per_minute: 2, ..Limits::default() });
+    let _first = Connection::open_room(&address, "first", "a").unwrap();
+    let _second = Connection::open_room(&address, "second", "a").unwrap();
+    let third = Connection::open_room(&address, "third", "a").err().unwrap_or_default();
+    assert!(third.contains("too many tries"), "{third}");
+}
+
+#[test]
+fn a_server_opens_no_more_rooms_than_it_may() {
+    let (_server, address) = server(Limits { rooms: 1, ..Limits::default() });
+    let _first = Connection::open_room(&address, "first", "a").unwrap();
+    let second = Connection::open_room(&address, "second", "a").err().unwrap_or_default();
+    assert!(second.contains("full"), "{second}");
+}
+
+#[test]
+fn a_spent_month_opens_no_new_rooms_but_keeps_those_open() {
+    let (server, address) = server(Limits { month_bytes: 1000, ..Limits::default() });
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
+    let (to_host, to_guest) = (host.link(), guest.link());
+    to_host.send(guest.mac(), vec![0; 2000]);
+    assert_eq!(wait(&to_guest).len(), 1);
+    let late = Connection::open_room(&address, "late", "a").err().unwrap_or_default();
+    assert!(late.contains("this month"), "{late}");
+    to_guest.send(host.mac(), b"still".to_vec());
+    assert_eq!(wait(&to_host), vec![(guest.mac(), b"still".to_vec())]);
+    assert!(server.status().contains("bytes = "), "{}", server.status());
+}
+
+#[test]
+fn a_room_is_reached_by_a_name() {
+    let (server, _) = server(Limits::default());
+    let host = Connection::open_room(&format!("localhost:{}", server.port()), "host", "a").unwrap();
+    assert!(host.open(), "a name that gives an IPv6 address first");
+}
+
+/// a Hello sent by hand, and the stream w/ the server's answer
+fn hello(address: &str, ask: Ask, rejoin: Option<Rejoin>) -> (TcpStream, FromRoom) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    let hello = ToRoom::Hello { version: VERSION, nickname: "stranger".into(), build: "a".into(), ask, rejoin };
+    write(&mut stream, &hello).unwrap();
+    let answer = read(&mut stream).unwrap();
+    (stream, answer)
+}
+
+#[test]
+fn made_up_rejoins_cost_tries_and_tell_nothing() {
+    let (_server, address) = server(Limits { tries_per_minute: 3, ..Limits::default() });
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let name = host.code().split('-').next().unwrap().to_owned() + "-" + host.code().rsplit('-').next().unwrap();
+    let rejoin = Some(Rejoin { mac: host.mac(), key: 1, received: 0 });
+    let answers: Vec<String> = [Ask::Enter(name), Ask::Enter("ACORN-00".into()), Ask::Enter("ACORN-01".into())]
+        .into_iter()
+        .map(|ask| match hello(&address, ask, rejoin).1 {
+            FromRoom::Refused(reason) => reason,
+            _ => "let in".into(),
+        })
+        .collect();
+    assert!(answers.iter().all(|answer| answer == SEAT_GONE), "{answers:?}");
+    let next = Connection::open_room(&address, "next", "a").err().unwrap_or_default();
+    assert!(next.contains("too many tries"), "{next}");
+}
+
+#[test]
+fn someone_with_only_the_room_name_is_kept_from_the_room() {
+    let (server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
+    let name = host.code().split('-').next().unwrap().to_owned() + "-" + host.code().rsplit('-').next().unwrap();
+    let (mut stranger, welcome) = hello(&address, Ask::Enter(name), None);
+    assert!(matches!(welcome, FromRoom::Welcome { .. }));
+    write(&mut stranger, &ToRoom::Note("look at me".into())).unwrap();
+    write(&mut stranger, &ToRoom::Packet { to: BROADCAST, body: b"junk".to_vec() }).unwrap();
+    guest.link().send(BROADCAST, b"for members".to_vec());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(host.members().len(), 2, "the stranger isn't shown");
+    assert!(guest.members().iter().all(|member| member.note.is_empty()));
+    assert_eq!(server.status().lines().nth(1), Some("members = 3"));
+    stranger.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    while let Ok(message) = read::<FromRoom>(&mut stranger) {
+        assert!(!matches!(message, FromRoom::Packet { .. } | FromRoom::Members(_)), "the stranger hears nothing of the room");
+    }
+}
