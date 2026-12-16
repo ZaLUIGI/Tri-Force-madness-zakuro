@@ -213,7 +213,7 @@ impl House {
     /// a new room for opener, none when the server can't hold another
     fn open(&self, build: &str) -> Result<Arc<Mutex<Room>>, String> {
         if self.month_spent() {
-            return Err("the room server has passed all the traffic it may this month".to_owned());
+            return Err("the room server has used up this month's traffic, new rooms open again next month".to_owned());
         }
         let mut rooms = self.rooms.lock().map_err(|_| "the room server broke".to_owned())?;
         if rooms.len() >= self.limits.rooms.min(NAMES) {

@@ -349,7 +349,7 @@ impl Connection {
         let hello = ToRoom::Hello { version: VERSION, nickname: nickname.to_owned(), build: build.to_owned(), ask, rejoin: None };
         let Welcomed { stream, mac, room, opener, key: seat_key, .. } = greet(&target, &hello).map_err(|error| match error {
             NoWelcome::Unreachable(reason) => reason,
-            NoWelcome::TurnedAway(reason) => format!("the room server turned you away, {reason}"),
+            NoWelcome::TurnedAway(reason) => reason,
         })?;
         let code = code(&room).ok_or("the room server named the room oddly")?;
         let mut shared = Shared::new(mac, Some(stream.try_clone().map_err(|error| error.to_string())?));
