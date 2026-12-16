@@ -28,7 +28,7 @@ pub const BROADCAST: Mac = [0xFF; 6];
 /// the port a room server listens on unless told otherwise
 pub const DEFAULT_PORT: u16 = 24873;
 /// servers and members on another version don't meet
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// biggest message, a beacon or packet w/ room to spare
 const LARGEST: usize = 64 * 1024;
 /// how long joining waits for the room server to answer
@@ -96,10 +96,24 @@ pub struct Member {
 /// the room a member asks for
 #[derive(Clone, Serialize, Deserialize)]
 enum Ask {
-    /// a new one, which they open
-    Open,
+    /// a new one, which they open; public gives its password, to list it for anyone to come into
+    Open { public: Option<[u8; 2]> },
     /// the one w/ that name, see code::RoomName
     Enter(String),
+    /// the public rooms of the asker's build, answered w/ FromRoom::Rooms, then the server hangs up
+    List,
+}
+
+/// a public room, as the list shows it
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    /// its whole code, for anyone to come in with
+    pub code: String,
+    /// the opener's nickname
+    pub host: String,
+    pub members: u8,
+    /// how many the room holds
+    pub most: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -127,6 +141,7 @@ enum FromRoom {
     /// key lets the member back into this seat if they lose the room; received counts the member's packets the room has
     Welcome { mac: Mac, room: String, opener: Mac, key: u64, received: u64 },
     Refused(String),
+    Rooms(Vec<Listed>),
     Members(Vec<Member>),
     Packet { from: Mac, body: Vec<u8> },
     /// when the room sent it, by its own clock, for the member to send right back
@@ -317,6 +332,21 @@ fn server_address(address: &str) -> Result<SocketAddr, String> {
         .ok_or_else(not)
 }
 
+/// the public rooms on the room server at server that run build, the fullest first
+pub fn public_rooms(server: &str, build: &str) -> Result<Vec<Listed>, String> {
+    let target = server_address(server)?;
+    let hello = ToRoom::Hello { version: VERSION, nickname: String::new(), build: build.to_owned(), ask: Ask::List, rejoin: None };
+    let mut stream = TcpStream::connect_timeout(&target, PATIENCE).map_err(|error| format!("could not reach the room server, {error}"))?;
+    write(&mut stream, &hello).map_err(|error| format!("could not ask the room server, {error}"))?;
+    stream.set_read_timeout(Some(PATIENCE)).map_err(|error| error.to_string())?;
+    match read::<FromRoom>(&mut stream) {
+        Ok(FromRoom::Rooms(rooms)) => Ok(rooms),
+        Ok(FromRoom::Refused(reason)) => Err(reason),
+        Ok(_) => Err("the room server answered something else".to_owned()),
+        Err(error) => Err(format!("the room server did not answer, {error}")),
+    }
+}
+
 /// this program in a room
 pub struct Connection {
     outbox: Sender<Out>,
@@ -325,9 +355,11 @@ pub struct Connection {
 
 impl Connection {
     /// opens a room on the room server at server (`host:port`) as nickname, build naming this program, see ToRoom::Hello
-    pub fn open_room(server: &str, nickname: &str, build: &str) -> Result<Connection, String> {
+    /// a public room is listed w/ its code for anyone running the same build
+    pub fn open_room(server: &str, nickname: &str, build: &str, public: bool) -> Result<Connection, String> {
         let password = seal::random_password();
-        let (connection, name) = Connection::connect(server, nickname, build, Ask::Open, Some(RoomKey::new()), |name| {
+        let ask = Ask::Open { public: public.then_some(password) };
+        let (connection, name) = Connection::connect(server, nickname, build, ask, Some(RoomKey::new()), |name| {
             Some(Code { room: RoomName::parse(name)?, password })
         })?;
         log::info!("opened the room {name} as {nickname}");
@@ -528,7 +560,7 @@ fn receive(shared: &Shared, answering: &Sender<Out>, message: FromRoom) {
                 *refused = Some(reason);
             }
         }
-        FromRoom::Welcome { .. } => {}
+        FromRoom::Welcome { .. } | FromRoom::Rooms(_) => {}
     }
 }
 

@@ -106,7 +106,7 @@ fn main() {
         let nickname = std::env::var("ZAKURO_NICK").unwrap_or_else(|_| format!("boot{}", std::process::id()));
         let build = env!("CARGO_PKG_VERSION");
         let connection = match room.as_str() {
-            "open" => zakuro_core::room::Connection::open_room(&server, &nickname, build),
+            "open" => zakuro_core::room::Connection::open_room(&server, &nickname, build, false),
             code => zakuro_core::room::Connection::enter(&server, code, &nickname, build),
         };
         let connection = connection.unwrap_or_else(|error| {

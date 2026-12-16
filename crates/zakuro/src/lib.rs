@@ -107,6 +107,11 @@ pub trait GameOverlay {
         None
     }
 
+    /// the room server players of this program meet on unless they set another, `host:port`
+    fn room_server(&self) -> Option<String> {
+        None
+    }
+
     /// files to lay over the game's RomFS as it loads, made from the game's own, see zakuro_core::Config::romfs_files
     fn romfs_files(&self) -> Option<fn(&Title) -> Vec<(String, Vec<u8>)>> {
         None
@@ -285,6 +290,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         microphone: None,
         blowing: std::sync::Arc::default(),
         room: None,
+        room_list: None,
         dlp_guest: None,
         dlp_own: None,
         wireless_reboot: None,
@@ -317,6 +323,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     if let Some(folder) = app.settings.games.clone() {
         app.library.scan(&folder);
     }
+    app.menus.usual_room_server = app.usual_room_server().is_some();
     if app.options.room_host {
         app.open_room();
     } else if let Some(code) = app.options.room.clone() {
@@ -610,6 +617,8 @@ struct App {
     /// set while the blowing key is held, the mic hears it
     blowing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     room: Option<zakuro_core::room::Connection>,
+    /// the public rooms being asked for
+    room_list: Option<std::sync::mpsc::Receiver<Result<Vec<zakuro_core::room::Listed>, String>>>,
     /// Download Play as a guest, while in a room w/ no game running
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// the player's own copy of the child joined for, played instead of one sent
@@ -1442,6 +1451,8 @@ impl App {
                 }
             }
             Action::LeaveRoom => self.leave_room(),
+            Action::ListRooms => self.list_rooms(),
+            Action::EnterRoom(code) => self.enter_room(&code),
             Action::DlpJoin(index) => self.join_download_play(index),
             Action::DlpLeave => {
                 if let Some(guest) = &mut self.dlp_guest {
@@ -1578,6 +1589,10 @@ impl App {
             }
             self.leave_room();
             self.enter_room(&invite.code);
+        }
+        if let Some(listed) = self.room_list.as_ref().and_then(|list| list.try_recv().ok()) {
+            self.menus.public_rooms = Some(listed);
+            self.room_list = None;
         }
         if let Some(notice) = self.room.as_ref().and_then(|room| room.notices().pop()) {
             self.menus.toast = Some((notice, Instant::now()));
@@ -1769,13 +1784,32 @@ impl App {
         }
     }
 
-    /// the room server rooms open on: the one asked for, the one set, or the one the program was built with
+    /// the room server rooms open on: the one asked for, the one set, the program's own, or the one Zakuro was built with
     fn room_server(&self) -> Option<String> {
         let set = self.options.server.as_deref().unwrap_or(&self.settings.room_server).trim();
         match set {
-            "" => option_env!("ZAKURO_ROOM_SERVER").map(str::to_owned),
+            "" => self.usual_room_server(),
             set => Some(set.to_owned()),
         }
+    }
+
+    fn usual_room_server(&self) -> Option<String> {
+        self.overlay.as_ref().and_then(|overlay| overlay.room_server()).or_else(|| option_env!("ZAKURO_ROOM_SERVER").map(str::to_owned))
+    }
+
+    /// asks the room server for its public rooms, on a thread of its own so the window doesn't wait
+    fn list_rooms(&mut self) {
+        let Some(server) = self.room_server() else {
+            self.menus.public_rooms = Some(Err("there's no room server set".into()));
+            return;
+        };
+        let (answer, list) = std::sync::mpsc::channel();
+        let build = self.build();
+        std::thread::spawn(move || {
+            let _ = answer.send(zakuro_core::room::public_rooms(&server, &build));
+        });
+        self.room_list = Some(list);
+        self.menus.public_rooms = None;
     }
 
     fn build(&self) -> String {
@@ -1788,7 +1822,7 @@ impl App {
             self.menus.message = Some("Set a room server in the Multiplayer window first.".into());
             return;
         };
-        match zakuro_core::room::Connection::open_room(&server, &self.nickname(), &self.build()) {
+        match zakuro_core::room::Connection::open_room(&server, &self.nickname(), &self.build(), self.menus.room_public) {
             Ok(room) => self.in_room(room),
             Err(error) => self.menus.message = Some(format!("Could not open a room, {error}.")),
         }

@@ -42,6 +42,9 @@ pub enum Action {
     LeaveRoom,
     /// send the member at that MAC out of the room the player opened
     SendAway([u8; 6]),
+    /// ask the room server for its public rooms, or come into one w/ its code
+    ListRooms,
+    EnterRoom(String),
     /// take part in the Download Play offer at this place in the list, or leave the one taken part in
     DlpJoin(usize),
     DlpLeave,
@@ -91,6 +94,14 @@ pub struct Menus {
     /// the multiplayer window, and the room code typed in it
     pub multiplayer_open: bool,
     pub room_code: String,
+    /// the room opened next is listed for anyone
+    pub room_public: bool,
+    /// the room server's public rooms, none while they're asked for
+    pub public_rooms: Option<Result<Vec<zakuro_core::room::Listed>, String>>,
+    /// the program comes w/ a room server of its own
+    pub usual_room_server: bool,
+    /// the list was asked for since the window opened
+    listed_once: bool,
     /// the page the program built on Zakuro adds, see GameOverlay::menu
     pub own_page_open: bool,
     /// the icons of the games offered for Download Play
@@ -596,6 +607,37 @@ impl Menus {
         actions
     }
 
+    /// the room server's public rooms, each w/ a Join button
+    fn public_rooms_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Public rooms").strong());
+            if ui.add_enabled(self.public_rooms.is_some(), egui::Button::new("Refresh").small()).clicked() {
+                actions.push(Action::ListRooms);
+            }
+        });
+        match &self.public_rooms {
+            None => {
+                ui.label(RichText::new("Looking for rooms...").weak());
+            }
+            Some(Err(error)) => {
+                ui.label(RichText::new(format!("Could not get the list, {error}.")).weak());
+            }
+            Some(Ok(rooms)) if rooms.is_empty() => {
+                ui.label(RichText::new("No public rooms right now. Open one and tick Public for others to find it.").weak());
+            }
+            Some(Ok(rooms)) => {
+                for room in rooms {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}'s room, {} of {}", room.host, room.members, room.most));
+                        if ui.small_button("Join").clicked() {
+                            actions.push(Action::EnterRoom(room.code.clone()));
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     /// the multiplayer window, when open, the room the player's in, or joining one and opening one
     pub fn multiplayer(&mut self, ctx: &egui::Context, settings: &mut Settings, room: Option<&RoomView>) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -687,6 +729,12 @@ impl Menus {
                     }
                 }
                 None => {
+                    if !self.listed_once {
+                        self.listed_once = true;
+                        actions.push(Action::ListRooms);
+                    }
+                    self.public_rooms_list(ui, &mut actions);
+                    ui.separator();
                     ui.label(RichText::new("Join a room").strong());
                     ui.horizontal(|ui| {
                         ui.label("Code");
@@ -698,19 +746,25 @@ impl Menus {
                     ui.separator();
                     ui.label(RichText::new("Open a room").strong());
                     ui.label(RichText::new("You get a code to give your friends.").weak());
+                    ui.checkbox(&mut self.room_public, "Public, so anyone playing can see it and join").on_hover_text(
+                        "The room and its code show in everyone's list. You can still send anyone away, and they can't come back.",
+                    );
                     if ui.button("Open").clicked() {
                         actions.push(Action::HostRoom);
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label("Room server");
-                        let built_in = option_env!("ZAKURO_ROOM_SERVER").map_or("host:port", |_| "the usual one");
+                        let built_in = if self.usual_room_server { "the usual one" } else { "host:port" };
                         ui.add(egui::TextEdit::singleline(&mut settings.room_server).hint_text(built_in))
                             .on_hover_text("Where rooms open. Everyone in a room needs the same one.");
                     });
                 }
             }
         });
+        if !open {
+            self.listed_once = false;
+        }
         self.multiplayer_open = open;
         if *settings != before {
             actions.push(Action::Settings);

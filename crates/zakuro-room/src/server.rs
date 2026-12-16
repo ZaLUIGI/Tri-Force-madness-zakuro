@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::OsRng;
 
-use crate::code::{RoomName, NAMES};
-use crate::{read, write, Ask, FromRoom, Mac, Member, Sent, ToRoom, BROADCAST, GRACE, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
+use crate::code::{Code, RoomName, NAMES};
+use crate::{read, write, Ask, FromRoom, Listed, Mac, Member, Sent, ToRoom, BROADCAST, GRACE, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
 
 /// what the server holds to, so it can share a small machine w/ other services
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +39,8 @@ impl Default for Limits {
 
 /// tries a code that turned out wrong counts as, so guessing runs out of tries fast
 const WRONG_CODE_TRIES: u32 = 5;
+/// public rooms a list gives at most
+const LISTED_MOST: usize = 50;
 /// the answer to any rejoin that fails
 pub(crate) const SEAT_GONE: &str = "the seat in the room is gone";
 /// how often the status file is written
@@ -85,6 +87,10 @@ struct Room {
     /// bytes the room may still send now, and when that was worked out
     allowance: (f64, Instant),
     opened: Instant,
+    /// the password of a room listed for anyone, none for a room only its code gets into
+    public: Option<[u8; 2]>,
+    /// where those the opener sent away came from, kept out for as long as the room is open
+    barred: Vec<IpAddr>,
 }
 
 /// a member, the stream they're written thru, and since when they're gone, if they are
@@ -211,7 +217,7 @@ impl House {
     }
 
     /// a new room for opener, none when the server can't hold another
-    fn open(&self, build: &str) -> Result<Arc<Mutex<Room>>, String> {
+    fn open(&self, build: &str, public: Option<[u8; 2]>) -> Result<Arc<Mutex<Room>>, String> {
         if self.month_spent() {
             return Err("the room server has used up this month's traffic, new rooms open again next month".to_owned());
         }
@@ -228,10 +234,35 @@ impl House {
             next: 1,
             allowance: (self.limits.room_bytes_per_second as f64, Instant::now()),
             opened: Instant::now(),
+            public,
+            barred: Vec::new(),
         }));
         rooms.insert(name, room.clone());
         log::info!("a room opened, {} open", rooms.len());
         Ok(room)
+    }
+
+    /// the public rooms of build w/ room to come in and their opener still there, the fullest first
+    fn listed(&self, build: &str) -> Vec<Listed> {
+        let rooms: Vec<Arc<Mutex<Room>>> = self.rooms.lock().map(|rooms| rooms.values().cloned().collect()).unwrap_or_default();
+        let mut listed: Vec<Listed> = rooms
+            .iter()
+            .filter_map(|room| {
+                let room = room.lock().ok()?;
+                let password = room.public.filter(|_| room.build == build)?;
+                let host = room.taken.iter().find(|seat| seat.member.mac == room.opener && seat.away.is_none())?;
+                let members = room.taken.iter().filter(|seat| seat.admitted).count();
+                (room.taken.len() < self.limits.members).then(|| Listed {
+                    code: Code { room: room.name, password }.to_string(),
+                    host: host.member.nickname.clone(),
+                    members: members as u8,
+                    most: self.limits.members as u8,
+                })
+            })
+            .collect();
+        listed.sort_by_key(|room| std::cmp::Reverse(room.members));
+        listed.truncate(LISTED_MOST);
+        listed
     }
 
     fn find(&self, name: &str) -> Option<Arc<Mutex<Room>>> {
@@ -417,6 +448,11 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
     if version != VERSION {
         return refuse(&mut stream, "the room server runs another version");
     }
+    // listing gives only what's public, it costs no try
+    if matches!(ask, Ask::List) {
+        let _ = write(&mut stream, &FromRoom::Rooms(house.listed(&build)));
+        return;
+    }
     if rejoin.is_none() && !house.try_from(address, 1) {
         return refuse(&mut stream, "too many tries, wait a minute");
     }
@@ -426,8 +462,9 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
         refuse(stream, SEAT_GONE)
     };
     let found = match &ask {
-        Ask::Open => house.open(&build),
+        Ask::Open { public } => house.open(&build, *public),
         Ask::Enter(name) => house.find(name).ok_or_else(|| "no room has that code, or it closed".to_owned()),
+        Ask::List => return,
     };
     if rejoin.is_some() && found.is_err() {
         return seat_gone(&mut stream);
@@ -441,7 +478,7 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
     let mac = {
         let Ok(mut room) = room.lock() else { return };
         let back = rejoin.and_then(|rejoin| room.taken.iter().position(|seat| seat.member.mac == rejoin.mac && seat.key == rejoin.key));
-        let opening = matches!(ask, Ask::Open);
+        let opening = matches!(ask, Ask::Open { .. });
         if back.is_none() {
             if rejoin.is_some() {
                 return seat_gone(&mut stream);
@@ -449,6 +486,9 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
             // a room its opener left has nobody to let others in
             if !opening && room.taken.is_empty() {
                 return refuse(&mut stream, "no room has that code, or it closed");
+            }
+            if room.barred.contains(&address) {
+                return refuse(&mut stream, "the room's opener sent you away");
             }
             if let Some(reason) = refusal(&room, &house.limits, version, &nickname, &build) {
                 return refuse(&mut stream, reason);
@@ -547,8 +587,11 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
                 ToRoom::SendAway { mac: whom, wrong_code } if room.opener == mac && whom != mac => {
                     if let Some(gone) = room.taken.iter().position(|seat| seat.member.mac == whom) {
                         let seat = room.taken.remove(gone);
+                        // a mistyped code costs tries, only the opener's own choice keeps someone out
                         if wrong_code {
                             house.try_from(seat.address, WRONG_CODE_TRIES);
+                        } else {
+                            room.barred.push(seat.address);
                         }
                         if let Ok(mut stream) = seat.stream.lock() {
                             let reason = if wrong_code { "the code is wrong" } else { "the room's opener sent you away" };
@@ -592,7 +635,7 @@ mod tests {
 
     #[test]
     fn a_room_waits_once_it_sent_more_than_its_share() {
-        let mut room = Room { name: RoomName::nth(0), opener: [0; 6], build: String::new(), taken: Vec::new(), next: 1, allowance: (1000.0, Instant::now()), opened: Instant::now() };
+        let mut room = Room { name: RoomName::nth(0), opener: [0; 6], build: String::new(), taken: Vec::new(), next: 1, allowance: (1000.0, Instant::now()), opened: Instant::now(), public: None, barred: Vec::new() };
         assert_eq!(room.spend(800, 1000), Duration::ZERO);
         let wait = room.spend(700, 1000);
         assert!(wait > Duration::from_millis(400) && wait < Duration::from_millis(600), "{wait:?}");

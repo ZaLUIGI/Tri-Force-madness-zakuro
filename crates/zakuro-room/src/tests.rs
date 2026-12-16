@@ -38,7 +38,7 @@ fn wrong(code: &str) -> String {
 #[test]
 fn members_come_in_with_the_code_and_hear_each_other() {
     let (server, address) = server(Limits::default());
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     assert!(host.opened());
     assert!(Code::parse(host.code()).is_some(), "{}", host.code());
     let guest = Connection::enter(&address, &host.code().to_lowercase(), "guest", "a").unwrap();
@@ -61,7 +61,7 @@ fn members_come_in_with_the_code_and_hear_each_other() {
 #[test]
 fn a_wrong_code_is_turned_away_and_the_opener_told() {
     let (server, address) = server(Limits::default());
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let refused = Connection::enter(&address, &wrong(host.code()), "guesser", "a").err().unwrap_or_default();
     assert!(refused.contains("the code is wrong"), "{refused}");
     assert!(soon(|| host.members().len() == 1), "the guesser has no seat left");
@@ -75,7 +75,7 @@ fn a_wrong_code_is_turned_away_and_the_opener_told() {
 #[test]
 fn rooms_turn_away_other_builds_and_taken_nicknames() {
     let (_server, address) = server(Limits::default());
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let other = Connection::enter(&address, host.code(), "other", "b").err().unwrap_or_default();
     assert!(other.contains("plays on a and you have b"), "{other}");
     let same = Connection::enter(&address, host.code(), "host", "a").err().unwrap_or_default();
@@ -88,7 +88,7 @@ fn rooms_turn_away_other_builds_and_taken_nicknames() {
 #[test]
 fn the_opener_sends_a_member_away() {
     let (server, address) = server(Limits::default());
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
     guest.send_away(host.mac());
     host.send_away(guest.mac());
@@ -101,7 +101,7 @@ fn the_opener_sends_a_member_away() {
 #[test]
 fn a_member_who_loses_the_room_gets_back_and_hears_what_was_missed() {
     let (server, address) = server(Limits::default());
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
     let (to_host, to_guest) = (host.link(), guest.link());
     server.cut();
@@ -131,29 +131,29 @@ fn a_member_who_loses_the_room_gets_back_and_hears_what_was_missed() {
 #[test]
 fn an_address_gets_few_tries_a_minute() {
     let (_server, address) = server(Limits { tries_per_minute: 2, ..Limits::default() });
-    let _first = Connection::open_room(&address, "first", "a").unwrap();
-    let _second = Connection::open_room(&address, "second", "a").unwrap();
-    let third = Connection::open_room(&address, "third", "a").err().unwrap_or_default();
+    let _first = Connection::open_room(&address, "first", "a", false).unwrap();
+    let _second = Connection::open_room(&address, "second", "a", false).unwrap();
+    let third = Connection::open_room(&address, "third", "a", false).err().unwrap_or_default();
     assert!(third.contains("too many tries"), "{third}");
 }
 
 #[test]
 fn a_server_opens_no_more_rooms_than_it_may() {
     let (_server, address) = server(Limits { rooms: 1, ..Limits::default() });
-    let _first = Connection::open_room(&address, "first", "a").unwrap();
-    let second = Connection::open_room(&address, "second", "a").err().unwrap_or_default();
+    let _first = Connection::open_room(&address, "first", "a", false).unwrap();
+    let second = Connection::open_room(&address, "second", "a", false).err().unwrap_or_default();
     assert!(second.contains("full"), "{second}");
 }
 
 #[test]
 fn a_spent_month_opens_no_new_rooms_but_keeps_those_open() {
     let (server, address) = server(Limits { month_bytes: 1000, ..Limits::default() });
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
     let (to_host, to_guest) = (host.link(), guest.link());
     to_host.send(guest.mac(), vec![0; 2000]);
     assert_eq!(wait(&to_guest).len(), 1);
-    let late = Connection::open_room(&address, "late", "a").err().unwrap_or_default();
+    let late = Connection::open_room(&address, "late", "a", false).err().unwrap_or_default();
     assert!(late.contains("this month"), "{late}");
     to_guest.send(host.mac(), b"still".to_vec());
     assert_eq!(wait(&to_host), vec![(guest.mac(), b"still".to_vec())]);
@@ -163,7 +163,7 @@ fn a_spent_month_opens_no_new_rooms_but_keeps_those_open() {
 #[test]
 fn a_room_is_reached_by_a_name() {
     let (server, _) = server(Limits::default());
-    let host = Connection::open_room(&format!("localhost:{}", server.port()), "host", "a").unwrap();
+    let host = Connection::open_room(&format!("localhost:{}", server.port()), "host", "a", false).unwrap();
     assert!(host.open(), "a name that gives an IPv6 address first");
 }
 
@@ -179,7 +179,7 @@ fn hello(address: &str, ask: Ask, rejoin: Option<Rejoin>) -> (TcpStream, FromRoo
 #[test]
 fn made_up_rejoins_cost_tries_and_tell_nothing() {
     let (_server, address) = server(Limits { tries_per_minute: 3, ..Limits::default() });
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let name = host.code().split('-').next().unwrap().to_owned() + "-" + host.code().rsplit('-').next().unwrap();
     let rejoin = Some(Rejoin { mac: host.mac(), key: 1, received: 0 });
     let answers: Vec<String> = [Ask::Enter(name), Ask::Enter("ACORN-00".into()), Ask::Enter("ACORN-01".into())]
@@ -190,14 +190,14 @@ fn made_up_rejoins_cost_tries_and_tell_nothing() {
         })
         .collect();
     assert!(answers.iter().all(|answer| answer == SEAT_GONE), "{answers:?}");
-    let next = Connection::open_room(&address, "next", "a").err().unwrap_or_default();
+    let next = Connection::open_room(&address, "next", "a", false).err().unwrap_or_default();
     assert!(next.contains("too many tries"), "{next}");
 }
 
 #[test]
 fn someone_with_only_the_room_name_is_kept_from_the_room() {
     let (server, address) = server(Limits::default());
-    let host = Connection::open_room(&address, "host", "a").unwrap();
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
     let name = host.code().split('-').next().unwrap().to_owned() + "-" + host.code().rsplit('-').next().unwrap();
     let (mut stranger, welcome) = hello(&address, Ask::Enter(name), None);
@@ -213,4 +213,31 @@ fn someone_with_only_the_room_name_is_kept_from_the_room() {
     while let Ok(message) = read::<FromRoom>(&mut stranger) {
         assert!(!matches!(message, FromRoom::Packet { .. } | FromRoom::Members(_)), "the stranger hears nothing of the room");
     }
+}
+
+#[test]
+fn public_rooms_are_listed_for_their_build_and_entered_from_the_list() {
+    let (_server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a", true).unwrap();
+    let _private = Connection::open_room(&address, "private", "a", false).unwrap();
+    let _other = Connection::open_room(&address, "other", "b", true).unwrap();
+    let listed = public_rooms(&address, "a").unwrap();
+    assert_eq!(listed, vec![Listed { code: host.code().to_owned(), host: "host".into(), members: 1, most: 4 }]);
+    let guest = Connection::enter(&address, &listed[0].code, "guest", "a").unwrap();
+    let (to_host, to_guest) = (host.link(), guest.link());
+    to_host.send(guest.mac(), b"sealed all the same".to_vec());
+    assert_eq!(wait(&to_guest), vec![(host.mac(), b"sealed all the same".to_vec())]);
+    assert!(soon(|| public_rooms(&address, "a").unwrap()[0].members == 2));
+    assert!(public_rooms(&address, "c").unwrap().is_empty());
+}
+
+#[test]
+fn a_member_sent_away_cant_come_back() {
+    let (_server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a", true).unwrap();
+    let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
+    host.send_away(guest.mac());
+    assert!(soon(|| !guest.open()));
+    let again = Connection::enter(&address, host.code(), "again", "a").err().unwrap_or_default();
+    assert!(again.contains("sent you away"), "{again}");
 }
