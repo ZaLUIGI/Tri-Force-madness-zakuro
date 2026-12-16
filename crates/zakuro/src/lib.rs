@@ -1607,7 +1607,8 @@ impl App {
 
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
-        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
+        // in a room the game keeps running behind a menu, a console that stops answering drops out of the team
+        let playing = self.game.is_some() && !self.paused && (self.room.is_some() || !self.menus.over_game()) && !typing;
         // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
@@ -1705,6 +1706,8 @@ impl App {
         let input = match &mut game.replay {
             Some(replay) => replay.input(game.frame),
             // with --focus-pad, a window in front of the game keeps the controller
+            // a menu over the game takes the buttons
+            None if self.menus.over_game() => InputState::default(),
             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
             None => self.gamepads.apply(self.keyboard.state()),
         };
