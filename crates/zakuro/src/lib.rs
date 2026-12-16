@@ -30,7 +30,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use zakuro_common::Screen;
 pub use zakuro_core::System;
 use zakuro_core::{loader, Config, FrameOutcome};
-use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage, ScreenLayout};
+use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage, ScreenLayout, Viewport};
 
 use gui::Gui;
 use input::Keyboard;
@@ -48,6 +48,7 @@ pub use zakuro_core::room;
 pub use zakuro_fs::Title;
 pub use program_code::Overrides;
 pub use zakuro_gpu::recolor;
+pub use zakuro_gpu::texture;
 
 use crate::settings::Orientation;
 
@@ -84,6 +85,10 @@ pub trait GameOverlay {
         false
     }
 
+    /// draws over the bottom screen while it shows, screen tells where its points land on the window;
+    /// touches still reach input, so a screen drawn here can take them from the game there
+    fn bottom_screen(&mut self, _ctx: &egui::Context, _screen: &BottomScreen) {}
+
     /// the name of the program's own page in the pause menu, none for no page
     fn menu_name(&self) -> Option<&str> {
         None
@@ -110,6 +115,28 @@ pub trait GameOverlay {
     /// C the program wants recompiled into its game's library, replacing functions of the game's
     fn overrides(&self) -> Option<Overrides> {
         None
+    }
+}
+
+/// where the bottom screen shows on the window, for a GameOverlay drawing over it
+pub struct BottomScreen {
+    /// in egui's points
+    rect: egui::Rect,
+    orientation: Orientation,
+}
+
+impl BottomScreen {
+    /// the window's point for a point of the screen as the game sees it, 0 to 320 across and 0 to 240 down
+    pub fn at(&self, x: f32, y: f32) -> egui::Pos2 {
+        let (u, v) = (x / 320.0, y / 240.0);
+        // the opposite of how touch turns the window's points into the screen's
+        let (u, v) = match self.orientation {
+            Orientation::North => (u, v),
+            Orientation::East => (1.0 - v, u),
+            Orientation::South => (1.0 - u, 1.0 - v),
+            Orientation::West => (v, 1.0 - u),
+        };
+        self.rect.min + egui::vec2(u * self.rect.width(), v * self.rect.height())
     }
 }
 
@@ -1019,13 +1046,16 @@ impl App {
         consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
     }
 
+    /// where the bottom screen is on the window, in pixels, none while it doesn't show
+    fn bottom_viewport(&self) -> Option<Viewport> {
+        let size = self.window.as_ref()?.inner_size();
+        layout(size.width, size.height, self.shown_screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale).1
+    }
+
     /// touches the bottom screen while the button is down over it
     fn touch(&mut self) {
-        let Some(window) = &self.window else { return };
-        let size = window.inner_size();
-        let (_, bottom) = layout(size.width, size.height, self.shown_screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
         // w/ the top screen alone there's nothing to touch
-        let Some(bottom) = bottom else {
+        let Some(bottom) = self.bottom_viewport() else {
             self.keyboard.touch(None);
             return;
         };
@@ -1855,6 +1885,7 @@ impl App {
             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
             .map(ago);
         let program_id = self.program_id();
+        let (bottom, orientation) = (self.bottom_viewport(), self.orientation);
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let show_fps = self.settings.show_fps;
         let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
@@ -1889,6 +1920,11 @@ impl App {
                     actions.extend(menus.game(ui, name, program_id, show_fps.then_some(*fps), *recompiled, fast, jobs, waiting.len(), saved.as_deref(), page_name.as_deref()));
                     if let Some(text) = &corner {
                         menus::corner(ui.ctx(), text);
+                    }
+                    if let (Some(overlay), Some(bottom)) = (own_page.as_mut(), &bottom) {
+                        let scale = ui.ctx().pixels_per_point();
+                        let rect = egui::Rect::from_min_size(egui::pos2(bottom.x, bottom.y) / scale, egui::vec2(bottom.width, bottom.height) / scale);
+                        overlay.bottom_screen(ui.ctx(), &BottomScreen { rect, orientation });
                     }
                 }
                 None => actions.extend(menus.library(ui, library, settings, jobs, waiting)),
