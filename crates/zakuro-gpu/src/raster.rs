@@ -1611,10 +1611,14 @@ impl TextureCache {
     }
 
     /// draws the known copies of pictures in their slots' colours from now on, or as the title has them
+    /// only the known copies change, the rest keep their texels and so the pictures the GPU has of them, nothing gets decoded again
     pub fn set_recolor(&mut self, recolor: Option<Arc<crate::recolor::Recolor>>) {
         self.recolor = recolor;
-        self.entries.clear();
-        self.texels = 0;
+        let recolor = self.recolor.as_deref();
+        for (&(_, format, width, height, _), decoded) in &mut self.entries {
+            let tinted = recolor.and_then(|recolor| recolor.apply(&decoded.bytes, format, width, height, &decoded.texels));
+            decoded.shown = tinted.unwrap_or_else(|| decoded.texels.clone());
+        }
     }
 
     /// the texels to draw for these, recoloured when they're a known copy
@@ -3809,6 +3813,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// new colours tint the known copies already decoded and leave every other texture's texels as they were
+    #[test]
+    fn new_colours_keep_other_textures() {
+        let rgba = |color: [u8; 4]| -> Vec<u8> { std::iter::repeat_n([color[3], color[2], color[1], color[0]], 64).flatten().collect() };
+        let (mut green, mut red) = (rgba([200, 180, 150, 255]), rgba([200, 180, 150, 255]));
+        green[..4].copy_from_slice(&[255, 0, 160, 0]);
+        red[..4].copy_from_slice(&[255, 0, 0, 160]);
+        let mut recolor = crate::recolor::Recolor::default();
+        recolor.learn(&[&green, &red], 0, 8, 8, 1, 0);
+        let mut cache = TextureCache::default();
+        let (copy, other) = ((0x1000, TextureFormat::Rgba8, 8, 8, 1), (0x2000, TextureFormat::Rgba8, 8, 8, 1));
+        let plain = cache.decoded(copy, &red).0;
+        let kept = cache.decoded(other, &[0x11; 256]).0;
+        recolor.set_colors(vec![None, Some([0, 0, 200])]);
+        cache.set_recolor(Some(Arc::new(recolor)));
+        assert!(Arc::ptr_eq(&cache.decoded(other, &[0x11; 256]).0, &kept), "not a copy, the same texels");
+        let tinted = cache.decoded(copy, &red).0;
+        assert_ne!(tinted, plain, "the red copy takes the colour");
+        cache.set_recolor(None);
+        assert_eq!(cache.decoded(copy, &red).0, plain, "and loses it again");
     }
 
     /// inside a command list memory only changes where draws write, so a texture gets checked once,
