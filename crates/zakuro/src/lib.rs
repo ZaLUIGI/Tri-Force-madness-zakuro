@@ -89,6 +89,9 @@ pub trait GameOverlay {
     /// touches still reach input, so a screen drawn here can take them from the game there
     fn bottom_screen(&mut self, _ctx: &egui::Context, _screen: &BottomScreen) {}
 
+    /// draws over the top screen while it shows, before bottom_screen, screen tells where its points land on the window
+    fn top_screen(&mut self, _ctx: &egui::Context, _screen: &TopScreen) {}
+
     /// the name of the program's own page in the pause menu, none for no page
     fn menu_name(&self) -> Option<&str> {
         None
@@ -159,16 +162,41 @@ pub struct BottomScreen {
 impl BottomScreen {
     /// the window's point for a point of the screen as the game sees it, 0 to 320 across and 0 to 240 down
     pub fn at(&self, x: f32, y: f32) -> egui::Pos2 {
-        let (u, v) = (x / 320.0, y / 240.0);
-        // the opposite of how touch turns the window's points into the screen's
-        let (u, v) = match self.orientation {
-            Orientation::North => (u, v),
-            Orientation::East => (1.0 - v, u),
-            Orientation::South => (1.0 - u, 1.0 - v),
-            Orientation::West => (v, 1.0 - u),
-        };
-        self.rect.min + egui::vec2(u * self.rect.width(), v * self.rect.height())
+        on_window(self.rect, self.orientation, x / 320.0, y / 240.0)
     }
+}
+
+/// where the top screen shows on the window, for a GameOverlay drawing over it
+pub struct TopScreen {
+    /// in egui's points
+    rect: egui::Rect,
+    orientation: Orientation,
+    /// across in the game's points, past 400 when it shows wider
+    width: f32,
+}
+
+impl TopScreen {
+    /// the window's point for a point of the screen, 0 to width across and 0 to 240 down
+    pub fn at(&self, x: f32, y: f32) -> egui::Pos2 {
+        on_window(self.rect, self.orientation, x / self.width, y / 240.0)
+    }
+
+    /// how wide it shows, in the game's points
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+}
+
+/// the window's point for a screen's point, u and v from 0 to 1 across and down it as the game sees it
+fn on_window(rect: egui::Rect, orientation: Orientation, u: f32, v: f32) -> egui::Pos2 {
+    // the opposite of how touch turns the window's points into the screen's
+    let (u, v) = match orientation {
+        Orientation::North => (u, v),
+        Orientation::East => (1.0 - v, u),
+        Orientation::South => (1.0 - u, 1.0 - v),
+        Orientation::West => (v, 1.0 - u),
+    };
+    rect.min + egui::vec2(u * rect.width(), v * rect.height())
 }
 
 /// what a GameOverlay shows after a frame
@@ -1117,6 +1145,14 @@ impl App {
         layout(size.width, size.height, self.shown_screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale).1
     }
 
+    /// where the top screen is on the window, in pixels, and how wide it is in the game's points, none while it doesn't show
+    fn top_viewport(&self) -> Option<(Viewport, f32)> {
+        let size = self.window.as_ref()?.inner_size();
+        let width = self.active.top_shape.width();
+        let top = layout(size.width, size.height, self.shown_screens(), self.orientation.screen_orientation(), width, self.active.integer_scale).0?;
+        Some((top, width))
+    }
+
     /// touches the bottom screen while the button is down over it
     fn touch(&mut self) {
         // w/ the top screen alone there's nothing to touch
@@ -2030,7 +2066,7 @@ impl App {
             .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
             .map(ago);
         let program_id = self.program_id();
-        let (bottom, orientation) = (self.bottom_viewport(), self.orientation);
+        let (top, bottom, orientation) = (self.top_viewport(), self.bottom_viewport(), self.orientation);
         let (Some(gui), Some(window)) = (&mut self.gui, &self.window) else { return Overlay::default() };
         let show_fps = self.settings.show_fps;
         let game = self.game.as_ref().map(|game| (game.name.clone(), game.fps, game.system.recompiled.is_some()));
@@ -2069,8 +2105,12 @@ impl App {
                     if let Some(text) = &corner {
                         menus::corner(ui.ctx(), text);
                     }
+                    let scale = ui.ctx().pixels_per_point();
+                    if let (Some(overlay), Some((top, width))) = (program.as_mut(), &top) {
+                        let rect = egui::Rect::from_min_size(egui::pos2(top.x, top.y) / scale, egui::vec2(top.width, top.height) / scale);
+                        overlay.top_screen(ui.ctx(), &TopScreen { rect, orientation, width: *width });
+                    }
                     if let (Some(overlay), Some(bottom)) = (program.as_mut(), &bottom) {
-                        let scale = ui.ctx().pixels_per_point();
                         let rect = egui::Rect::from_min_size(egui::pos2(bottom.x, bottom.y) / scale, egui::vec2(bottom.width, bottom.height) / scale);
                         overlay.bottom_screen(ui.ctx(), &BottomScreen { rect, orientation });
                     }
