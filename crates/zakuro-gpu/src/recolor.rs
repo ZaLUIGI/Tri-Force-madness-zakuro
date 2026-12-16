@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::raster::{fingerprint, texture_levels};
-use crate::texture::{sample_texel, TextureFormat};
+use crate::texture::{decode_texture, TextureFormat};
 
 /// copies closer than this in every channel count as the same, ETC1 blocks shift a little between them
 const SAME: u8 = 24;
@@ -87,13 +87,11 @@ fn decode(bytes: &[u8], format: TextureFormat, width: u32, height: u32, levels: 
     if bytes.len() < needed {
         return Vec::new();
     }
-    levels
-        .iter()
-        .flat_map(|level| {
-            let data = &bytes[level.bytes..];
-            (0..level.height).flat_map(move |y| (0..level.width).map(move |x| sample_texel(data, format, level.width, x, y)))
-        })
-        .collect()
+    let mut texels = Vec::new();
+    for level in levels {
+        decode_texture(&bytes[level.bytes..], format, level.width, level.height, &mut texels);
+    }
+    texels
 }
 
 fn luma([r, g, b, _]: [u8; 4]) -> u32 {

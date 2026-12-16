@@ -1,6 +1,6 @@
 //! PICA200 texture decoding
 
-use crate::format::morton_offset;
+use crate::format::{morton_interleave, morton_offset};
 
 /// a PICA texture format, straight from GPUREG_TEXUNIT0_TYPE and the matching registers for units 1/2, the hardware fixes the numbering
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +67,64 @@ impl TextureFormat {
             TextureFormat::Etc1 => 4,
             TextureFormat::Etc1A4 => 8,
             TextureFormat::Unknown(_) => 32,
+        }
+    }
+}
+
+/// where each of a tile's 64 texels sits, in the order memory holds them
+const TILE_ORDER: [(u32, u32); 64] = {
+    let mut order = [(0, 0); 64];
+    let mut i = 0;
+    while i < 64 {
+        let (x, y) = (i % 8, i / 8);
+        order[morton_interleave(x, y) as usize] = (x, y);
+        i += 1;
+    }
+    order
+};
+
+/// every texel of a width x height texture, row 0 first, each what sample_texel reads for it
+/// whole tiles go in the order memory holds them, w/ an ETC1 block's header read once for its 16 texels, a lot faster than a texel at a time
+/// anything else (part tiles, bytes cut short) goes a texel at a time
+pub fn decode_texture(data: &[u8], format: TextureFormat, width: u32, height: u32, out: &mut Vec<[u8; 4]>) {
+    let bits = format.bits_per_pixel() as usize;
+    let tiles = ((width / 8) * (height / 8)) as usize;
+    let whole = width.is_multiple_of(8) && height.is_multiple_of(8) && data.len() >= tiles * 8 * bits;
+    if !whole || matches!(format, TextureFormat::Unknown(_)) {
+        out.extend((0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| sample_texel(data, format, width, x, y)));
+        return;
+    }
+    let start = out.len();
+    out.resize(start + (width * height) as usize, [0; 4]);
+    let image = &mut out[start..];
+    for (index, tile) in data.chunks_exact(8 * bits).take(tiles).enumerate() {
+        let (left, top) = (index as u32 % (width / 8) * 8, index as u32 / (width / 8) * 8);
+        let mut put = |x: u32, y: u32, texel: [u8; 4]| image[((top + y) * width + left + x) as usize] = texel;
+        match format {
+            TextureFormat::Etc1 | TextureFormat::Etc1A4 => {
+                let size = 2 * bits;
+                for (sub, block) in tile.chunks_exact(size).enumerate() {
+                    let (alpha, color) = block.split_at(size - 8);
+                    let etc1 = Etc1::read(color);
+                    let (x0, y0) = (sub as u32 % 2 * 4, sub as u32 / 2 * 4);
+                    for (x, y) in (0..4).flat_map(|x| (0..4).map(move |y| (x, y))) {
+                        let [r, g, b] = etc1.texel(x, y);
+                        let a = if alpha.is_empty() { 0xFF } else { decode_etc1a4_alpha(alpha, x, y) };
+                        put(x0 + x, y0 + y, [r, g, b, a]);
+                    }
+                }
+            }
+            _ if bits >= 8 => {
+                for (&(x, y), bytes) in TILE_ORDER.iter().zip(tile.chunks_exact(bits / 8)) {
+                    put(x, y, decode_bytes(format, bytes));
+                }
+            }
+            _ => {
+                for (pair, &byte) in TILE_ORDER.chunks_exact(2).zip(tile) {
+                    put(pair[0].0, pair[0].1, decode_nibble(format, byte & 0xF));
+                    put(pair[1].0, pair[1].1, decode_nibble(format, byte >> 4));
+                }
+            }
         }
     }
 }
@@ -211,71 +269,83 @@ fn sample_etc1(data: &[u8], format: TextureFormat, width: u32, x: u32, y: u32) -
 
 /// decodes one pixel of a plain 8 byte ETC1 block
 fn decode_etc1_block(block: &[u8], x: u32, y: u32) -> [u8; 3] {
-    // little endian, bc why the hell would it match the spec
-    let word = u64::from_le_bytes(block.try_into().unwrap());
-    let low = (word & 0xFFFF_FFFF) as u32;
-    let high = (word >> 32) as u32;
+    Etc1::read(block).texel(x, y)
+}
 
-    let flip = high & 1 != 0;
-    let diff = high & 2 != 0;
+/// a plain 8 byte ETC1 block's header, its two base colours and tables, and its pixel indices
+struct Etc1 {
+    bases: [[u8; 3]; 2],
+    tables: [usize; 2],
+    flip: bool,
+    low: u32,
+}
 
-    let (base0, base1) = if diff {
-        let r0 = ((high >> 27) & 0x1F) as i32;
-        let g0 = ((high >> 19) & 0x1F) as i32;
-        let b0 = ((high >> 11) & 0x1F) as i32;
-        let dr = sign_extend_3((high >> 24) & 0x7);
-        let dg = sign_extend_3((high >> 16) & 0x7);
-        let db = sign_extend_3((high >> 8) & 0x7);
-        (
-            [expand5((r0) as u8), expand5((g0) as u8), expand5((b0) as u8)],
-            [
-                expand5((r0 + dr).clamp(0, 31) as u8),
-                expand5((g0 + dg).clamp(0, 31) as u8),
-                expand5((b0 + db).clamp(0, 31) as u8),
-            ],
-        )
-    } else {
-        (
-            [
-                expand4(((high >> 28) & 0xF) as u8),
-                expand4(((high >> 20) & 0xF) as u8),
-                expand4(((high >> 12) & 0xF) as u8),
-            ],
-            [
-                expand4(((high >> 24) & 0xF) as u8),
-                expand4(((high >> 16) & 0xF) as u8),
-                expand4(((high >> 8) & 0xF) as u8),
-            ],
-        )
-    };
+impl Etc1 {
+    fn read(block: &[u8]) -> Etc1 {
+        // little endian, bc why the hell would it match the spec
+        let word = u64::from_le_bytes(block.try_into().unwrap());
+        let low = (word & 0xFFFF_FFFF) as u32;
+        let high = (word >> 32) as u32;
 
-    let table0 = ((high >> 5) & 0x7) as usize;
-    let table1 = ((high >> 2) & 0x7) as usize;
+        let flip = high & 1 != 0;
+        let diff = high & 2 != 0;
+        let (base0, base1) = if diff {
+            let r0 = ((high >> 27) & 0x1F) as i32;
+            let g0 = ((high >> 19) & 0x1F) as i32;
+            let b0 = ((high >> 11) & 0x1F) as i32;
+            let dr = sign_extend_3((high >> 24) & 0x7);
+            let dg = sign_extend_3((high >> 16) & 0x7);
+            let db = sign_extend_3((high >> 8) & 0x7);
+            (
+                [expand5((r0) as u8), expand5((g0) as u8), expand5((b0) as u8)],
+                [
+                    expand5((r0 + dr).clamp(0, 31) as u8),
+                    expand5((g0 + dg).clamp(0, 31) as u8),
+                    expand5((b0 + db).clamp(0, 31) as u8),
+                ],
+            )
+        } else {
+            (
+                [
+                    expand4(((high >> 28) & 0xF) as u8),
+                    expand4(((high >> 20) & 0xF) as u8),
+                    expand4(((high >> 12) & 0xF) as u8),
+                ],
+                [
+                    expand4(((high >> 24) & 0xF) as u8),
+                    expand4(((high >> 16) & 0xF) as u8),
+                    expand4(((high >> 8) & 0xF) as u8),
+                ],
+            )
+        };
 
-    // which sub block this pixel belongs to depends on the flip bit,
-    // an unflipped block splits into left/right halves, a flipped one into top/bottom
-    let first_half = if flip { y < 2 } else { x < 2 };
-    let (base, table) = if first_half {
-        (base0, table0)
-    } else {
-        (base1, table1)
-    };
+        let table0 = ((high >> 5) & 0x7) as usize;
+        let table1 = ((high >> 2) & 0x7) as usize;
+        Etc1 { bases: [base0, base1], tables: [table0, table1], flip, low }
+    }
 
-    // the two 16 bit pixel index planes are stored transposed (column major) relative to (x, y)
-    let pixel_index = x * 4 + y;
-    let msb = (low >> (pixel_index + 16)) & 1;
-    let lsb = (low >> pixel_index) & 1;
-    // the table's four entries already alternate sign (like [2, 8, -2, -8]), so the (msb,
-    // lsb) pair picking one of them via modifier_index already encodes the sign,
-    // nothing else needs to branch on msb
-    let modifier_index = ((msb << 1) | lsb) as usize;
-    let delta = ETC1_MODIFIERS[table][modifier_index];
+    fn texel(&self, x: u32, y: u32) -> [u8; 3] {
+        // which sub block this pixel belongs to depends on the flip bit,
+        // an unflipped block splits into left/right halves, a flipped one into top/bottom
+        let half = if self.flip { y >= 2 } else { x >= 2 } as usize;
+        let (base, table) = (self.bases[half], self.tables[half]);
 
-    [
-        (base[0] as i32 + delta).clamp(0, 255) as u8,
-        (base[1] as i32 + delta).clamp(0, 255) as u8,
-        (base[2] as i32 + delta).clamp(0, 255) as u8,
-    ]
+        // the two 16 bit pixel index planes are stored transposed (column major) relative to (x, y)
+        let pixel_index = x * 4 + y;
+        let msb = (self.low >> (pixel_index + 16)) & 1;
+        let lsb = (self.low >> pixel_index) & 1;
+        // the table's four entries already alternate sign (like [2, 8, -2, -8]), so the (msb,
+        // lsb) pair picking one of them via modifier_index already encodes the sign,
+        // nothing else needs to branch on msb
+        let modifier_index = ((msb << 1) | lsb) as usize;
+        let delta = ETC1_MODIFIERS[table][modifier_index];
+
+        [
+            (base[0] as i32 + delta).clamp(0, 255) as u8,
+            (base[1] as i32 + delta).clamp(0, 255) as u8,
+            (base[2] as i32 + delta).clamp(0, 255) as u8,
+        ]
+    }
 }
 
 /// decodes one pixel's alpha from ETC1A4's 8 byte, 4 bit per texel alpha plane
@@ -314,6 +384,22 @@ const fn expand6(v: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// whole tiles at once read every texel the same as one at a time, part tiles and short bytes too
+    #[test]
+    fn whole_textures_decode_like_single_texels() {
+        let data: Vec<u8> = (0..64 * 32 * 4).map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for raw in 0..14 {
+            let format = TextureFormat::from_raw(raw);
+            for (width, height, bytes) in [(64, 32, data.len()), (8, 8, data.len()), (16, 8, 40), (4, 4, data.len()), (12, 8, data.len())] {
+                let mut whole = vec![[1, 2, 3, 4]];
+                decode_texture(&data[..bytes], format, width, height, &mut whole);
+                let single: Vec<[u8; 4]> = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| sample_texel(&data[..bytes], format, width, x, y)).collect();
+                assert_eq!(whole[0], [1, 2, 3, 4], "what was there stays");
+                assert!(whole[1..] == single[..], "{format:?} {width}x{height} from {bytes} bytes");
+            }
+        }
+    }
 
     #[test]
     fn rgba8_round_trips() {
@@ -427,3 +513,4 @@ mod tests {
         assert_eq!(gray_at(12, 4), block_gray(7));
     }
 }
+

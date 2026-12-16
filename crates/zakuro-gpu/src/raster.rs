@@ -1717,14 +1717,11 @@ impl TextureCache {
                 return (decoded.shown.clone(), decoded.replacement.clone());
             }
         }
-        let texels: Arc<[[u8; 4]]> = texture_levels(format, width, height, levels)
-            .flat_map(|level| {
-                let data = &data[level.bytes..];
-                (0..level.height)
-                    .flat_map(move |y| (0..level.width).map(move |x| (x, y)))
-                    .map(move |(x, y)| crate::texture::sample_texel(data, format, level.width, x, y))
-            })
-            .collect();
+        let mut decoding = Vec::new();
+        for level in texture_levels(format, width, height, levels) {
+            crate::texture::decode_texture(&data[level.bytes..], format, level.width, level.height, &mut decoding);
+        }
+        let texels: Arc<[[u8; 4]]> = decoding.into();
         let count = texels.len();
         if self.texels + count > CACHED_TEXELS {
             self.entries.clear();
