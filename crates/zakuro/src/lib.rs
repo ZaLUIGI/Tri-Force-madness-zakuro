@@ -1573,6 +1573,11 @@ impl App {
             self.menus.message = Some("The room closed, or the connection to it was lost.".into());
         }
         if let Some(invite) = self.overlay.as_mut().and_then(|overlay| overlay.join_room()) {
+            // asked from outside, as by an invite taken elsewhere, the player wants to see it happen
+            if let Some(window) = &self.window {
+                window.set_minimized(false);
+                window.focus_window();
+            }
             self.leave_room();
             self.menus.room_password = invite.password;
             self.join_room(&invite.address);
