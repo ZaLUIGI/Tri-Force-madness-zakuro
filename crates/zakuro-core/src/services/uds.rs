@@ -414,7 +414,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let now = system.cpu.cycles;
             let uds = &system.services.uds;
             let fresh = uds.listed_at.is_some_and(|at| at + nanos_to_ticks(LIST_FRESH_NANOS) >= now);
-            if uds.online && !fresh && uds.scan_waiting.is_none() {
+            // in a room the beacons come thru it, and no list is asked for
+            if uds.online && system.room.is_none() && !fresh && uds.scan_waiting.is_none() {
                 reply_result(system, buffer, command, 0);
                 wait_for_list(system, pointer, size, wanted);
             } else {
@@ -1478,6 +1479,27 @@ mod tests {
             Peer { node_id: id, mac: [0; 6], node }
         };
         beacon(&network, &[node(1, 'H'), node(2, 'C')])
+    }
+
+    /// online, a scan waits for a fresh list, but in a room it answers from the beacons the room brings
+    #[test]
+    fn a_scan_waits_for_a_list_only_out_of_a_room() {
+        for in_room in [false, true] {
+            let (mut system, buffer) = console(Link::pair().0);
+            if !in_room {
+                system.room = None;
+            }
+            system.services.uds.online = true;
+            initialize(&mut system, &buffer, 'C');
+            let mut scan = vec![0x000F_0404, 0x1000];
+            scan.extend([0u32; 13]);
+            scan[4] = 0xFFFF_FFFF;
+            scan[5] = 0xFFFF;
+            scan.extend([0xABCD, 7, 0, 0, (0x1000 << 4) | 12, 0x0800_1000]);
+            assert_eq!(request(&mut system, &buffer, &scan), 0);
+            assert_eq!(system.services.uds.scan_waiting.is_some(), !in_room);
+            assert_eq!(list_wanted(&mut system), !in_room);
+        }
     }
 
     /// a listed beacon reaches a scan only as this service would make it
