@@ -694,6 +694,7 @@ impl ApplicationHandler for App {
                 backend.set_stereo(self.active.stereo());
                 self.gui = Some(Gui::new(&window));
                 self.window = Some(window);
+                self.show_icon(None);
                 self.backend = Some(backend);
                 if self.options.fullscreen {
                     self.toggle_fullscreen();
@@ -982,7 +983,7 @@ impl App {
     fn show_icon(&self, rgba: Option<&[u8]>) {
         let Some(window) = &self.window else { return };
         let size = library::ICON_SIZE as u32;
-        let icon = || rgba.and_then(|rgba| winit::window::Icon::from_rgba(rgba.to_vec(), size, size).ok());
+        let icon = || own_icon().or_else(|| rgba.and_then(|rgba| winit::window::Icon::from_rgba(rgba.to_vec(), size, size).ok()));
         window.set_window_icon(icon());
         // on Windows the window's icon is only the title bar's small one
         #[cfg(windows)]
@@ -2078,6 +2079,18 @@ fn shown_right(system: &mut System) -> Option<(zakuro_core::Screen, Option<GpuSc
         return Some(((std::sync::Arc::new(Vec::new()), Screen::Top.width() * scale, Screen::Top.height() * scale), Some(gpu)));
     }
     system.read_right_eye_scaled().map(|screen| (screen, None))
+}
+
+/// the icon built into the program: a game's own build has one, and keeps it over the running game's
+fn own_icon() -> Option<winit::window::Icon> {
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::IconExtWindows;
+        // the id an exe's first icon resource gets
+        winit::window::Icon::from_resource(1, None).ok()
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 /// keeps the renderer kind referenced even when a backend feature is off
