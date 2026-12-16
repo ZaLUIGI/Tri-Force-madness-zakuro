@@ -121,6 +121,28 @@ pub struct Listed {
 /// the most a room's opener may show of it in the list
 pub const SHOWN_MOST: usize = 1024;
 
+/// a public room's local wireless network as the list shows it: its host's addr, channel and beacon
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub mac: Mac,
+    pub channel: u8,
+    /// an 802.11 beacon's body, its fixed fields then its tags
+    pub frame: Vec<u8>,
+}
+
+impl Shown {
+    /// what a room shows, if it reads as one and its beacon's tags fill it exactly, a stranger sends it
+    pub fn read(shown: &[u8]) -> Option<Shown> {
+        let shown: Shown = postcard::from_bytes(shown).ok()?;
+        let mut tags = shown.frame.get(12..)?;
+        while !tags.is_empty() {
+            let length = *tags.get(1)? as usize;
+            tags = tags.get(2 + length..)?;
+        }
+        Some(shown)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 enum ToRoom {
     /// build names the program joining, everyone in a room has to run the same one

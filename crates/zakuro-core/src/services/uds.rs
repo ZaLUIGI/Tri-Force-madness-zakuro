@@ -13,7 +13,7 @@ use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
 use crate::kernel::thread::{nanos_to_ticks, ThreadId};
-use crate::room::{Mac, BROADCAST};
+use crate::room::{Mac, Shown, BROADCAST};
 use crate::System;
 
 // what GetConnectionStatus says the console is
@@ -225,14 +225,6 @@ pub enum RoomWanted {
     Open,
     /// come into the room w/ that code, its network is the one the title chose
     Enter(String),
-}
-
-/// a hosted network as the list of public rooms shows it
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Shown {
-    mac: Mac,
-    channel: u8,
-    frame: Vec<u8>,
 }
 
 /// a network from the list of public rooms, scanned as if its beacon came, and its room's code
@@ -739,8 +731,53 @@ pub fn room_failed(system: &mut System) {
 pub fn take_listed(system: &mut System, rooms: Vec<(String, Vec<u8>)>) {
     system.services.uds.listed = rooms
         .into_iter()
-        .filter_map(|(code, shown)| Some(Listed { code, shown: postcard::from_bytes(&shown).ok()? }))
+        .filter_map(|(code, shown)| Some(Listed { code, shown: Shown::read(&shown).filter(|shown| sound_beacon(&shown.frame))? }))
         .collect();
+}
+
+/// a beacon from the list came from a stranger, it reaches the title only if it's one this service could have made:
+/// read back into a network and its nodes, they make the same bytes
+fn sound_beacon(frame: &[u8]) -> bool {
+    let fixed = 12 + 10 + 9;
+    let Some(&[0xDD, length]) = frame.get(fixed..fixed + 2) else { return false };
+    let Some(info) = frame.get(fixed + 2..fixed + 2 + length as usize) else { return false };
+    if info.len() < 0x34 || info.len() != 0x34 + info[0x33] as usize || info[0x33] as usize > APPLICATION_DATA {
+        return false;
+    }
+    let mut network = vec![0u8; NETWORK_SIZE];
+    network[0x0C..0x0C + 0x1F].copy_from_slice(&info[0..0x1F]);
+    network[0x3F] = info[0x33];
+    network[0x40..0x40 + info[0x33] as usize].copy_from_slice(&info[0x34..]);
+    let max = network[0x1D] as usize;
+    if !(1..=MAX_NODES).contains(&max) {
+        return false;
+    }
+    // the nodes' tags, in one piece
+    let mut nodes = Vec::new();
+    let mut tags = &frame[fixed + 2 + length as usize..];
+    while let Some(&[0xDD, length]) = tags.get(0..2) {
+        let Some(tag) = tags.get(2..2 + length as usize).filter(|tag| tag.len() >= 4) else { return false };
+        nodes.extend_from_slice(&tag[4..]);
+        tags = &tags[2 + length as usize..];
+    }
+    if nodes.len() != 0x12 + max * 0x1E {
+        return false;
+    }
+    let mut peers = Vec::new();
+    for index in 0..max {
+        let entry = &nodes[0x12 + index * 0x1E..0x12 + (index + 1) * 0x1E];
+        let node_id = u16::from_be_bytes([entry[0x1C], entry[0x1D]]);
+        if node_id == 0 {
+            continue;
+        }
+        let mut node = vec![0u8; NODE_SIZE];
+        node[0..8].copy_from_slice(&u64::from_be_bytes(entry[0..8].try_into().unwrap()).to_le_bytes());
+        for i in 0..10 {
+            node[8 + i * 2..10 + i * 2].copy_from_slice(&u16::from_be_bytes([entry[8 + i * 2], entry[9 + i * 2]]).to_le_bytes());
+        }
+        peers.push(Peer { node_id, mac: [0; 6], node });
+    }
+    beacon(&network, &peers) == frame
 }
 
 /// the title's wireless is on and in no network, it may scan any moment
@@ -1366,6 +1403,53 @@ mod tests {
         assert_eq!(&system.services.uds.network[0..6], &mac);
     }
 
+    /// a host's beacon w/ two of its four nodes in
+    fn listed_beacon() -> Vec<u8> {
+        let mut network = vec![0u8; NETWORK_SIZE];
+        network[0x0C..0x0F].copy_from_slice(&NINTENDO_OUI);
+        network[0x0F] = 21;
+        network[0x18..0x1C].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        network[0x1D] = 4;
+        network[0x3F] = 3;
+        network[0x40..0x43].copy_from_slice(b"app");
+        let node = |id: u16, name: char| {
+            let mut node = vec![0u8; NODE_SIZE];
+            node[8..10].copy_from_slice(&(name as u16).to_le_bytes());
+            Peer { node_id: id, mac: [0; 6], node }
+        };
+        beacon(&network, &[node(1, 'H'), node(2, 'C')])
+    }
+
+    /// a listed beacon reaches a scan only as this service would make it
+    #[test]
+    fn malformed_listed_beacons_are_dropped() {
+        let good = listed_beacon();
+        assert!(sound_beacon(&good));
+        let mut wrong = Vec::new();
+        wrong.push(good[..good.len() - 1].to_vec());
+        let mut longer = good.clone();
+        longer.push(0);
+        wrong.push(longer);
+        // a node count past sixteen, appdata longer than the tag, a hash that doesn't match, a node w/ the wrong id
+        let info = 12 + 10 + 9 + 2;
+        for (at, value) in [(info + 0x11, 40u8), (info + 0x33, 0xC9), (info + 0x20, 0x55)] {
+            let mut bad = good.clone();
+            bad[at] = value;
+            wrong.push(bad);
+        }
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] = 9;
+        wrong.push(bad);
+        for frame in wrong {
+            assert!(!sound_beacon(&frame));
+            let shown = postcard::to_allocvec(&Shown { mac: [2; 6], channel: 11, frame }).unwrap();
+            let (mut system, _buffer) = console(Link::pair().0);
+            take_listed(&mut system, vec![("CODE".into(), shown)]);
+            assert!(system.services.uds.listed.is_empty());
+        }
+    }
+
     /// a network from the room list shows in a scan, and joining it asks for its room
     #[test]
     fn a_listed_network_is_scanned_and_its_room_entered() {
@@ -1373,7 +1457,7 @@ mod tests {
         system.room = None;
         system.services.uds.online = true;
         initialize(&mut system, &buffer, 'C');
-        let shown = Shown { mac: [2, 0x5A, 0x4B, 0, 0, 9], channel: 11, frame: vec![1, 2, 3] };
+        let shown = Shown { mac: [2, 0x5A, 0x4B, 0, 0, 9], channel: 11, frame: listed_beacon() };
         take_listed(&mut system, vec![("CODE".into(), postcard::to_allocvec(&shown).unwrap()), ("BAD".into(), vec![0xFF])]);
         assert!(looking(&system));
         let mut scan = vec![0x000F_0404, 0x1000];

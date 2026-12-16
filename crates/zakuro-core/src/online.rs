@@ -8,8 +8,10 @@ use crate::room::{public_rooms, Connection};
 use crate::services::uds::{self, RoomWanted};
 use crate::System;
 
-/// the list of public rooms is asked for again this often while the title's wireless is on in no network
+/// the list of public rooms is asked for again this often while the title's wireless is on in no network,
+/// twice as long each time it comes back the same, up to LIST_SLOWEST
 const LIST_EVERY: Duration = Duration::from_secs(3);
+const LIST_SLOWEST: Duration = Duration::from_secs(15);
 /// a room opened for the title is left once its wireless has been down this long, the title may start it again soon
 const DOWN_FOR: Duration = Duration::from_secs(10);
 
@@ -27,6 +29,9 @@ pub struct GameRooms {
     room: Option<Receiver<Result<Connection, String>>>,
     list: Option<Receiver<Result<Vec<crate::room::Listed>, String>>>,
     listed_at: Option<Instant>,
+    list_every: Duration,
+    /// the list last taken, to see it change
+    last_list: Vec<crate::room::Listed>,
     /// the program's room was opened or entered here, and since when the title's wireless has been down
     ours: bool,
     down_since: Option<Instant>,
@@ -34,7 +39,7 @@ pub struct GameRooms {
 
 impl GameRooms {
     pub fn new(nickname: &str, build: &str) -> GameRooms {
-        GameRooms { nickname: nickname.to_owned(), build: build.to_owned(), room: None, list: None, listed_at: None, ours: false, down_since: None }
+        GameRooms { nickname: nickname.to_owned(), build: build.to_owned(), room: None, list: None, listed_at: None, list_every: LIST_EVERY, last_list: Vec::new(), ours: false, down_since: None }
     }
 
     /// once a frame, w/ the room server set, if any, and whether the program's in a room now
@@ -92,12 +97,25 @@ impl GameRooms {
         if let Some(listed) = self.list.as_ref().and_then(|list| list.try_recv().ok()) {
             self.list = None;
             match listed {
-                Ok(rooms) => uds::take_listed(system, rooms.into_iter().map(|room| (room.code, room.shown)).collect()),
-                Err(error) => log::warn!("online: the public rooms couldn't be listed, {error}"),
+                Ok(rooms) => {
+                    self.list_every = if rooms == self.last_list { (self.list_every * 2).min(LIST_SLOWEST) } else { LIST_EVERY };
+                    uds::take_listed(system, rooms.iter().map(|room| (room.code.clone(), room.shown.clone())).collect());
+                    self.last_list = rooms;
+                }
+                Err(error) => {
+                    self.list_every = LIST_SLOWEST;
+                    log::warn!("online: the public rooms couldn't be listed, {error}");
+                }
             }
         }
-        let due = self.listed_at.is_none_or(|at| at.elapsed() >= LIST_EVERY);
-        if self.list.is_some() || !due || !uds::looking(system) {
+        if !uds::looking(system) {
+            // the next time the title looks, it gets a fresh list straight away
+            self.listed_at = None;
+            self.list_every = LIST_EVERY;
+            return;
+        }
+        let due = self.listed_at.is_none_or(|at| at.elapsed() >= self.list_every);
+        if self.list.is_some() || !due {
             return;
         }
         self.listed_at = Some(Instant::now());

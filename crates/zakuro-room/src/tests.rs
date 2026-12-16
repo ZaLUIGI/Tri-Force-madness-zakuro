@@ -248,11 +248,31 @@ fn only_a_public_rooms_opener_shows_it_in_the_list() {
     let host = Connection::open_room(&address, "host", "a", true).unwrap();
     let private = Connection::open_room(&address, "private", "a", false).unwrap();
     let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
-    guest.link().show(b"not the opener".to_vec());
-    private.link().show(b"not public".to_vec());
-    host.link().show(b"the network".to_vec());
-    assert!(soon(|| public_rooms(&address, "a").unwrap()[0].shown == b"the network"));
+    // fixed fields, then two tags that fill the frame
+    let mut frame = vec![0u8; 12];
+    frame.extend_from_slice(&[0xDD, 2, 1, 2, 0xDD, 0]);
+    let shown = postcard::to_allocvec(&Shown { mac: host.mac(), channel: 11, frame }).unwrap();
+    guest.link().show(shown.clone());
+    private.link().show(shown.clone());
+    host.link().show(b"not a network".to_vec());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(public_rooms(&address, "a").unwrap()[0].shown.is_empty());
+    host.link().show(shown.clone());
+    assert!(soon(|| public_rooms(&address, "a").unwrap()[0].shown == shown));
     host.link().show(vec![0; crate::SHOWN_MOST + 1]);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(public_rooms(&address, "a").unwrap()[0].shown, b"the network");
+    assert_eq!(public_rooms(&address, "a").unwrap()[0].shown, shown);
+}
+
+#[test]
+fn a_shown_beacon_has_to_be_filled_by_its_tags() {
+    let read = |frame: Vec<u8>| Shown::read(&postcard::to_allocvec(&Shown { mac: [2; 6], channel: 11, frame }).unwrap());
+    let mut frame = vec![0u8; 12];
+    frame.extend_from_slice(&[0xDD, 2, 1, 2]);
+    assert!(read(frame.clone()).is_some());
+    frame.push(0xDD);
+    assert!(read(frame.clone()).is_none());
+    frame.push(9);
+    assert!(read(frame).is_none());
+    assert!(read(vec![0; 11]).is_none());
 }

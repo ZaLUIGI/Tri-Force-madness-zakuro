@@ -14,7 +14,7 @@ use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::OsRng;
 
 use crate::code::{Code, RoomName, NAMES};
-use crate::{read, write, Ask, FromRoom, Listed, Mac, Member, Sent, ToRoom, BROADCAST, SHOWN_MOST, GRACE, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
+use crate::{read, write, Ask, FromRoom, Listed, Mac, Member, Sent, Shown, ToRoom, BROADCAST, SHOWN_MOST, GRACE, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
 
 /// what the server holds to, so it can share a small machine w/ other services
 #[derive(Debug, Clone, PartialEq)]
@@ -423,9 +423,18 @@ impl Drop for Server {
 }
 
 /// why someone can't take a seat in room, none when they can
+/// what a member on another version is told, an old game can update itself
+fn version_refusal(version: u32) -> Option<&'static str> {
+    match version.cmp(&VERSION) {
+        std::cmp::Ordering::Less => Some("this version of the game is older than the room server's, update it to play online"),
+        std::cmp::Ordering::Greater => Some("the room server is older than this version of the game"),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 fn refusal(room: &Room, limits: &Limits, version: u32, nickname: &str, build: &str) -> Option<String> {
-    if version != VERSION {
-        Some("the room server runs another version".to_owned())
+    if let Some(reason) = version_refusal(version) {
+        Some(reason.to_owned())
     } else if room.build != build {
         Some(format!("the room plays on {} and you have {build}, everyone needs the same", room.build))
     } else if room.taken.len() >= limits.members {
@@ -449,8 +458,8 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
     let _ = stream.set_read_timeout(Some(PATIENCE));
     let Ok(ToRoom::Hello { version, nickname, build, ask, rejoin }) = read(&mut stream) else { return };
     let _ = stream.set_read_timeout(None);
-    if version != VERSION {
-        return refuse(&mut stream, "the room server runs another version");
+    if let Some(reason) = version_refusal(version) {
+        return refuse(&mut stream, reason);
     }
     // listing gives only what's public, it costs no try
     if matches!(ask, Ask::List) {
@@ -584,7 +593,9 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
                         room.announce();
                     }
                 }
-                ToRoom::Show(shown) if room.opener == mac && room.public.is_some() && shown.len() <= SHOWN_MOST => room.shown = shown,
+                ToRoom::Show(shown) if room.opener == mac && room.public.is_some() && shown.len() <= SHOWN_MOST && (shown.is_empty() || Shown::read(&shown).is_some()) => {
+                    room.shown = shown
+                }
                 ToRoom::Note(note) => {
                     room.taken[index].member.note = note;
                     room.announce();
