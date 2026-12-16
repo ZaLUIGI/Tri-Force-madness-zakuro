@@ -1,6 +1,7 @@
 //! rooms for a title's own local wireless menus: hosting a network opens a public room, the public rooms show in its scans,
 //! and joining one of their networks enters that room, all on threads of their own so the game keeps running
 
+use std::net::ToSocketAddrs;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -35,11 +36,14 @@ pub struct GameRooms {
     /// the program's room was opened or entered here, and since when the title's wireless has been down
     ours: bool,
     down_since: Option<Instant>,
+    /// the server's name looked up once, on a thread b4 the title needs it: a first lookup can take seconds
+    address: Option<String>,
+    looking_up: Option<Receiver<Option<String>>>,
 }
 
 impl GameRooms {
     pub fn new(nickname: &str, build: &str) -> GameRooms {
-        GameRooms { nickname: nickname.to_owned(), build: build.to_owned(), room: None, list: None, listed_at: None, list_every: LIST_EVERY, last_list: Vec::new(), ours: false, down_since: None }
+        GameRooms { nickname: nickname.to_owned(), build: build.to_owned(), room: None, list: None, listed_at: None, list_every: LIST_EVERY, last_list: Vec::new(), ours: false, down_since: None, address: None, looking_up: None }
     }
 
     /// once a frame, w/ the room server set, if any, and whether the program's in a room now
@@ -48,7 +52,9 @@ impl GameRooms {
         if !in_room {
             self.ours = false;
         }
-        let server = server?;
+        let named = server?;
+        let server = self.address(named);
+        let server = server.as_str();
         if let Some(wanted) = uds::room_wanted(system) {
             self.room = (!in_room).then(|| self.connect(server, wanted));
         }
@@ -59,6 +65,24 @@ impl GameRooms {
             self.list_rooms(system, server);
         }
         self.leave_when_down(system)
+    }
+
+    /// the server's address once looked up, its name until then
+    fn address(&mut self, named: &str) -> String {
+        if let Some(address) = self.looking_up.as_ref().and_then(|looking_up| looking_up.try_recv().ok()) {
+            self.looking_up = None;
+            self.address = address;
+        }
+        if self.address.is_none() && self.looking_up.is_none() {
+            let (answer, looking_up) = channel();
+            let named = named.to_owned();
+            std::thread::spawn(move || {
+                let address = named.to_socket_addrs().ok().and_then(|mut addresses| addresses.find(|address| address.is_ipv4()));
+                let _ = answer.send(address.map(|address| address.to_string()));
+            });
+            self.looking_up = Some(looking_up);
+        }
+        self.address.clone().unwrap_or_else(|| named.to_owned())
     }
 
     fn connect(&self, server: &str, wanted: RoomWanted) -> Receiver<Result<Connection, String>> {
@@ -87,6 +111,8 @@ impl GameRooms {
             }
             Err(error) => {
                 log::warn!("online: no room for the game's wireless, {error}");
+                // the server may have moved
+                self.address = None;
                 uds::room_failed(system);
                 None
             }
@@ -107,6 +133,12 @@ impl GameRooms {
                     log::warn!("online: the public rooms couldn't be listed, {error}");
                 }
             }
+        }
+        if uds::list_wanted(system) {
+            // a list that left b4 the scan may miss a team made since
+            self.list = None;
+            self.listed_at = None;
+            self.list_every = LIST_EVERY;
         }
         if !uds::looking(system) {
             // the next time the title looks, it gets a fresh list straight away

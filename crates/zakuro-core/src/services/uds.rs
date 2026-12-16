@@ -37,6 +37,9 @@ const APPLICATION_DATA: usize = 0xC8;
 const BEACON_NANOS: u64 = 102_400_000;
 /// a scan takes about this long on the console
 const SCAN_NANOS: u64 = 300_000_000;
+/// a scan answers from a room list this new, else it waits for a fresh one, at most LIST_WAIT_NANOS
+const LIST_FRESH_NANOS: u64 = 1_000_000_000;
+const LIST_WAIT_NANOS: u64 = 3_000_000_000;
 /// joining waits this long for the host
 const JOIN_NANOS: u64 = 5_000_000_000;
 /// a title waits this long for the program to open or enter a room, the room server may be far
@@ -218,6 +221,16 @@ struct Hosting {
     passphrase: Vec<u8>,
 }
 
+/// a scan waiting for a fresh room list, to write what it finds where the title asked
+#[derive(Debug)]
+struct ScanWaiting {
+    event: ObjectId,
+    until: u64,
+    pointer: u32,
+    size: u32,
+    wanted: Mac,
+}
+
 /// what the program should do w/ a room for the title's wireless
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RoomWanted {
@@ -261,6 +274,13 @@ pub struct UdsState {
     hosting: Option<Hosting>,
     #[serde(skip)]
     listed: Vec<Listed>,
+    #[serde(skip)]
+    listed_at: Option<u64>,
+    #[serde(skip)]
+    scan_waiting: Option<ScanWaiting>,
+    /// a scan asked for the room list now
+    #[serde(skip)]
+    list_now: bool,
     /// what the room list last got told of the network hosted, and when it may be told again
     #[serde(skip)]
     shown: Vec<u8>,
@@ -390,11 +410,20 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let size = word(system, 1);
             let mac: Vec<u8> = [4, 5].iter().flat_map(|&i| word(system, i).to_le_bytes()).take(6).collect();
             let pointer = word(system, 20);
-            scan(system, pointer, size, mac.try_into().unwrap());
-            reply_result(system, buffer, command, 0);
-            // the radio listens a while b4 it answers
-            let tick = system.cpu.cycles;
-            system.kernel.sleep_current(nanos_to_ticks(SCAN_NANOS), tick);
+            let wanted: Mac = mac.try_into().unwrap();
+            let now = system.cpu.cycles;
+            let uds = &system.services.uds;
+            let fresh = uds.listed_at.is_some_and(|at| at + nanos_to_ticks(LIST_FRESH_NANOS) >= now);
+            if uds.online && !fresh && uds.scan_waiting.is_none() {
+                reply_result(system, buffer, command, 0);
+                wait_for_list(system, pointer, size, wanted);
+            } else {
+                scan(system, pointer, size, wanted);
+                reply_result(system, buffer, command, 0);
+                // the radio listens a while b4 it answers
+                let tick = system.cpu.cycles;
+                system.kernel.sleep_current(nanos_to_ticks(SCAN_NANOS), tick);
+            }
         }
         // SetApplicationData(size, data)
         0x0010 => {
@@ -693,6 +722,31 @@ fn wait_for_room(system: &mut System, buffer: &CommandBuffer, network: Vec<u8>, 
     log::info!("uds: the title hosts a network, waiting for a room");
 }
 
+/// a host that just made a team is in the list only from then on, so the scan holds until the program has a fresh list
+fn wait_for_list(system: &mut System, pointer: u32, size: u32, wanted: Mac) {
+    let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS scan")));
+    system.kernel.objects.add_ref(event);
+    let tick = system.cpu.cycles;
+    let wait = nanos_to_ticks(LIST_WAIT_NANOS);
+    // the wait outlasts until a little, so the scan is written b4 the title reads it
+    system.kernel.begin_wait(vec![event], false, Some(wait + nanos_to_ticks(SCAN_NANOS)), tick);
+    let uds = &mut system.services.uds;
+    uds.scan_waiting = Some(ScanWaiting { event, until: tick + wait, pointer, size, wanted });
+    uds.list_now = true;
+}
+
+fn finish_scan(system: &mut System) {
+    let Some(waiting) = system.services.uds.scan_waiting.take() else { return };
+    scan(system, waiting.pointer, waiting.size, waiting.wanted);
+    system.kernel.signal_event(waiting.event);
+    system.kernel.objects.release(waiting.event);
+}
+
+/// a scan wants the room list now, asked once a frame, see online
+pub fn list_wanted(system: &mut System) -> bool {
+    std::mem::take(&mut system.services.uds.list_now)
+}
+
 /// what the program should do w/ a room for the title, asked once a frame, see online
 pub fn room_wanted(system: &mut System) -> Option<RoomWanted> {
     system.services.uds.wanted.take()
@@ -733,6 +787,8 @@ pub fn take_listed(system: &mut System, rooms: Vec<(String, Vec<u8>)>) {
         .into_iter()
         .filter_map(|(code, shown)| Some(Listed { code, shown: Shown::read(&shown).filter(|shown| sound_beacon(&shown.frame))? }))
         .collect();
+    system.services.uds.listed_at = Some(system.cpu.cycles);
+    finish_scan(system);
 }
 
 /// a beacon from the list came from a stranger, it reaches the title only if it's one this service could have made:
@@ -798,6 +854,10 @@ fn waited_too_long(system: &mut System) {
     if system.services.uds.hosting.as_ref().is_some_and(|hosting| hosting.until <= now) {
         log::info!("uds: no room came for the network");
         room_failed(system);
+    }
+    if system.services.uds.scan_waiting.as_ref().is_some_and(|waiting| waiting.until <= now) {
+        log::warn!("uds: no room list came for the scan");
+        finish_scan(system);
     }
     if system.services.uds.joining.as_ref().is_some_and(|joining| joining.until <= now) {
         log::info!("uds: the host never answered");
