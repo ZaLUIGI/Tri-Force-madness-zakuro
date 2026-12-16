@@ -1148,7 +1148,7 @@ impl App {
     /// where the top screen is on the window, in pixels, and how wide it is in the game's points, none while it doesn't show
     fn top_viewport(&self) -> Option<(Viewport, f32)> {
         let size = self.window.as_ref()?.inner_size();
-        let width = self.active.top_shape.width();
+        let width = self.top_shape.width();
         let top = layout(size.width, size.height, self.shown_screens(), self.orientation.screen_orientation(), width, self.active.integer_scale).0?;
         Some((top, width))
     }
