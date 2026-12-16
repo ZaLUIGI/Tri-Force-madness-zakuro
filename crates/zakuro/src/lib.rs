@@ -42,7 +42,7 @@ use settings::{CameraSource, MicrophoneSource, Renderer, Screens, Settings};
 
 pub use zakuro_core::memory::Memory;
 pub use zakuro_core::services::hid::{InputState, PadState};
-pub use zakuro_core::recompiled::Linked;
+pub use zakuro_core::recompiled::{Linked, GENERATION};
 pub use egui;
 pub use zakuro_core::room;
 pub use zakuro_fs::Title;
@@ -132,6 +132,12 @@ pub trait GameOverlay {
     fn join_room(&mut self) -> Option<RoomInvite> {
         None
     }
+
+    /// draws the program's own windows each frame, over the library or the game, w/ the data folder and whether a game runs
+    fn windows(&mut self, _ctx: &egui::Context, _data_dir: Option<&Path>, _playing: bool) {}
+
+    /// draws the program's own part at the end of the Settings window
+    fn settings(&mut self, _ui: &mut egui::Ui) {}
 }
 
 /// a room as a friend comes into it, on the room server they have set
@@ -2027,9 +2033,9 @@ impl App {
             game.system.cheats.iter().map(|cheat| (cheat.name.clone(), cheat.enabled, cheat.notes.join("\n"), cheat.builtin)).collect::<Vec<_>>()
         });
         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
-        let mut own_page = self.overlay.as_mut().filter(|_| game.is_some());
-        let page_name = own_page.as_ref().and_then(|overlay| overlay.menu_name().map(str::to_owned));
-        let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
+        let mut program = self.overlay.as_mut();
+        let page_name = program.as_ref().filter(|_| game.is_some()).and_then(|overlay| overlay.menu_name().map(str::to_owned));
+        let (menus, library, settings, jobs, waiting, data_dir) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting, &self.data_dir);
         let mut actions = Vec::new();
         let overlay = gui.frame(window, |ui| {
             match &game {
@@ -2038,7 +2044,7 @@ impl App {
                     if let Some(text) = &corner {
                         menus::corner(ui.ctx(), text);
                     }
-                    if let (Some(overlay), Some(bottom)) = (own_page.as_mut(), &bottom) {
+                    if let (Some(overlay), Some(bottom)) = (program.as_mut(), &bottom) {
                         let scale = ui.ctx().pixels_per_point();
                         let rect = egui::Rect::from_min_size(egui::pos2(bottom.x, bottom.y) / scale, egui::vec2(bottom.width, bottom.height) / scale);
                         overlay.bottom_screen(ui.ctx(), &BottomScreen { rect, orientation });
@@ -2047,7 +2053,11 @@ impl App {
                 None => actions.extend(menus.library(ui, library, settings, jobs, waiting)),
             }
             let own = program_id.is_some_and(|id| settings.has_own(id));
-            actions.extend(menus.settings(ui.ctx(), settings, own));
+            actions.extend(menus.settings(ui.ctx(), settings, own, &mut |ui| {
+                if let Some(overlay) = program.as_mut() {
+                    overlay.settings(ui);
+                }
+            }));
             actions.extend(menus.game_settings(ui.ctx(), settings));
             if menus.multiplayer_open {
                 actions.extend(menus.multiplayer(ui.ctx(), settings, room.as_ref()));
@@ -2055,8 +2065,11 @@ impl App {
             if let Some(cheats) = &cheats {
                 actions.extend(menus.cheats(ui.ctx(), cheats));
             }
-            if let Some(overlay) = own_page.as_mut().filter(|_| menus.own_page_open) {
+            if let Some(overlay) = program.as_mut().filter(|_| game.is_some() && menus.own_page_open) {
                 overlay.menu(ui.ctx(), &mut menus.own_page_open);
+            }
+            if let Some(overlay) = program.as_mut() {
+                overlay.windows(ui.ctx(), data_dir.as_deref(), game.is_some());
             }
             if let Some(request) = &keyboard {
                 actions.extend(menus.keyboard(ui.ctx(), request));

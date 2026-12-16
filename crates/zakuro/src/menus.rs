@@ -772,8 +772,9 @@ impl Menus {
         actions
     }
 
-    /// the settings window, when open, own says the running game has settings of its own, which go over these
-    pub fn settings(&mut self, ctx: &egui::Context, settings: &mut Settings, own: bool) -> Vec<Action> {
+    /// the settings window, when open, own says the running game has settings of its own, which go over these,
+    /// and program draws the program's own part last
+    pub fn settings(&mut self, ctx: &egui::Context, settings: &mut Settings, own: bool, program: &mut dyn FnMut(&mut egui::Ui)) -> Vec<Action> {
         let mut actions = Vec::new();
         let before = settings.clone();
         let mut open = self.settings_open;
@@ -937,6 +938,7 @@ impl Menus {
                     settings.pad = PadButtons::default();
                     self.rebinding_pad = None;
                 }
+                program(ui);
             });
         self.settings_open = open;
         if !open {
@@ -1306,7 +1308,7 @@ mod tests {
         for _ in 0..3 {
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             ctx.run_ui(input, |ui| {
-                menus.settings(ui.ctx(), &mut settings, false);
+                menus.settings(ui.ctx(), &mut settings, false, &mut |_| {});
             })
             .drop_without_applying_deltas();
         }

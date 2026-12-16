@@ -13,7 +13,7 @@ use crate::kernel::object::ObjectId;
 use crate::memory::Memory;
 use crate::System;
 
-pub use recomp_abi::Linked;
+pub use recomp_abi::{Linked, GENERATION};
 
 /// the lib `3dsrecomp build` installed for a title, if any
 pub fn installed(program_id: u64) -> Option<std::path::PathBuf> {
