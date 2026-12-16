@@ -10,6 +10,8 @@ use crate::texture::{decode_texture, TextureFormat};
 
 /// copies closer than this in every channel count as the same, ETC1 blocks shift a little between them
 const SAME: u8 = 24;
+/// the least a channel counts for when it lightens, so even black keeps a sheen on its highlights
+const DARKEST: f32 = 40.0;
 
 /// a triangle in texture coordinates, 0 to 1 across, 0 at the bottom to 1 at the top
 pub type Triangle = [[f32; 2]; 3];
@@ -194,8 +196,9 @@ fn tint(texel: [u8; 4], [r, g, b]: [u8; 3], brightness: u32) -> [u8; 4] {
     let shade = luma(texel) as f32 / brightness as f32;
     let channel = |c: u8| {
         let c = c as f32;
-        // past the average, lighter shades head for white rather than clip
-        let lit = if shade <= 1.0 { c * shade } else { c + (255.0 - c) * (shade - 1.0).min(1.0) };
+        // past the average, lighter shades head for white rather than clip, but no faster than the colour itself grows,
+        // so a dark colour stays dark instead of washing out
+        let lit = if shade <= 1.0 { c * shade } else { (c + (255.0 - c) * (shade - 1.0).min(1.0)).min(c.max(DARKEST) * shade) };
         lit.round().clamp(0.0, 255.0) as u8
     };
     [channel(r), channel(g), channel(b), texel[3]]
@@ -235,7 +238,7 @@ mod tests {
         assert!(recolor.apply(&green, format, 8, 8, &decode(&green, format, 8, 8, 1)).is_none(), "the green copy's slot has none");
     }
 
-    /// a bright piece and a dark one in different colours: each takes the colour itself at its own average, not white or black
+    /// a bright piece and a dark one in different colours: each takes the colour itself at its own average
     #[test]
     fn a_piece_apart_is_shaded_on_its_own() {
         let format = TextureFormat::Rgba8;
@@ -260,7 +263,7 @@ mod tests {
         together.learn(&[&green, &red], RGBA8, 0, &[]);
         together.set_colors(vec![None, Some([0, 0, 200])]);
         let washed = together.apply(&red, format, 8, 8, &texels).unwrap()[bright];
-        assert!(washed[0] > 150, "shaded together it heads for white, {washed:?}");
+        assert_ne!(washed, [0, 0, 200, 255], "shaded together it drifts off the colour");
     }
 
     /// a strip of three copies, each band takes its own slot's colour
@@ -290,6 +293,14 @@ mod tests {
     fn shading_survives_the_tint() {
         assert_eq!(tint([50, 50, 50, 255], [200, 100, 0], 100), [100, 50, 0, 255]);
         assert_eq!(tint([100, 100, 100, 7], [200, 100, 0], 100), [200, 100, 0, 7]);
-        assert_eq!(tint([200, 200, 200, 255], [200, 100, 0], 100), [255, 255, 255, 255]);
+        assert_eq!(tint([200, 200, 200, 255], [200, 100, 0], 100), [255, 200, 80, 255]);
+    }
+
+    /// a highlight on a dark colour stays near it, where heading for white would wash it out
+    #[test]
+    fn a_dark_colour_stays_dark() {
+        assert_eq!(tint([150, 150, 150, 255], [32, 16, 48], 100), [60, 60, 72, 255]);
+        assert_eq!(tint([150, 150, 150, 255], [0, 0, 0], 100), [60, 60, 60, 255]);
+        assert_eq!(tint([150, 150, 150, 255], [200, 200, 200], 100), [228, 228, 228, 255], "light colours as before");
     }
 }
