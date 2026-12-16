@@ -3820,7 +3820,7 @@ mod tests {
         green[..4].copy_from_slice(&[255, 0, 160, 0]);
         red[..4].copy_from_slice(&[255, 0, 0, 160]);
         let mut recolor = crate::recolor::Recolor::default();
-        recolor.learn(&[&green, &red], 0, 8, 8, 1, 0);
+        recolor.learn(&[&green, &red], crate::recolor::Shape { format: 0, width: 8, height: 8, levels: 1 }, 0, &[]);
         let mut cache = TextureCache::default();
         let (copy, other) = ((0x1000, TextureFormat::Rgba8, 8, 8, 1), (0x2000, TextureFormat::Rgba8, 8, 8, 1));
         let plain = cache.decoded(copy, &red).0;
