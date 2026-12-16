@@ -13,6 +13,7 @@ pub mod loader;
 pub mod memory;
 pub mod microphone;
 pub mod mods;
+pub mod online;
 pub mod replay;
 pub use zakuro_room as room;
 pub mod recompiled;

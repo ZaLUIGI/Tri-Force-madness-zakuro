@@ -297,6 +297,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         blowing: std::sync::Arc::default(),
         room: None,
         room_list: None,
+        game_rooms: None,
         dlp_guest: None,
         dlp_own: None,
         wireless_reboot: None,
@@ -625,6 +626,8 @@ struct App {
     room: Option<zakuro_core::room::Connection>,
     /// the public rooms being asked for
     room_list: Option<std::sync::mpsc::Receiver<Result<Vec<zakuro_core::room::Listed>, String>>>,
+    /// rooms the game's own wireless menus open and enter
+    game_rooms: Option<zakuro_core::online::GameRooms>,
     /// Download Play as a guest, while in a room w/ no game running
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// the player's own copy of the child joined for, played instead of one sent
@@ -1600,6 +1603,7 @@ impl App {
             self.menus.public_rooms = Some(listed);
             self.room_list = None;
         }
+        self.rooms_for_game();
         if let Some(notice) = self.room.as_ref().and_then(|room| room.notices().pop()) {
             self.menus.toast = Some((notice, Instant::now()));
         }
@@ -1607,8 +1611,7 @@ impl App {
 
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
-        // in a room the game keeps running behind a menu, a console that stops answering drops out of the team
-        let playing = self.game.is_some() && !self.paused && (self.room.is_some() || !self.menus.over_game()) && !typing;
+        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
         // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
@@ -1706,8 +1709,6 @@ impl App {
         let input = match &mut game.replay {
             Some(replay) => replay.input(game.frame),
             // with --focus-pad, a window in front of the game keeps the controller
-            // a menu over the game takes the buttons
-            None if self.menus.over_game() => InputState::default(),
             None if self.options.focus_pad && !self.focused => self.keyboard.state(),
             None => self.gamepads.apply(self.keyboard.state()),
         };
@@ -1823,6 +1824,24 @@ impl App {
 
     fn build(&self) -> String {
         self.overlay.as_ref().and_then(|overlay| overlay.build()).unwrap_or_else(|| format!("Zakuro {}", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// opens or enters a room when the game's own wireless menus need one, and leaves it once they're done w/ it
+    fn rooms_for_game(&mut self) {
+        if self.game.is_none() {
+            return;
+        }
+        let server = self.room_server();
+        if self.game_rooms.is_none() {
+            self.game_rooms = Some(zakuro_core::online::GameRooms::new(&self.nickname(), &self.build()));
+        }
+        let in_room = self.room.is_some();
+        let (Some(game), Some(rooms)) = (&mut self.game, &mut self.game_rooms) else { return };
+        match rooms.frame(&mut game.system, server.as_deref(), in_room) {
+            Some(zakuro_core::online::RoomChange::Joined(room)) => self.in_room(room),
+            Some(zakuro_core::online::RoomChange::Leave) => self.leave_room(),
+            None => {}
+        }
     }
 
     /// opens a room on the room server, w/ a code for friends to come in with

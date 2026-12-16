@@ -28,7 +28,7 @@ pub const BROADCAST: Mac = [0xFF; 6];
 /// the port a room server listens on unless told otherwise
 pub const DEFAULT_PORT: u16 = 24873;
 /// servers and members on another version don't meet
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// biggest message, a beacon or packet w/ room to spare
 const LARGEST: usize = 64 * 1024;
 /// how long joining waits for the room server to answer
@@ -114,7 +114,12 @@ pub struct Listed {
     pub members: u8,
     /// how many the room holds
     pub most: u8,
+    /// what the opener's program shows of the room, see Link::show
+    pub shown: Vec<u8>,
 }
+
+/// the most a room's opener may show of it in the list
+pub const SHOWN_MOST: usize = 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 enum ToRoom {
@@ -133,6 +138,8 @@ enum ToRoom {
     LetIn(Mac),
     /// the member leaves on purpose, their seat isn't kept
     Leave,
+    /// from a public room's opener: what the list shows of the room, up to SHOWN_MOST bytes
+    Show(Vec<u8>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -681,6 +688,13 @@ impl Link {
     /// tells everyone in the room, and whoever joins later, the note
     pub fn note(&self, note: &str) {
         let _ = self.outbox.send(Out::Room(ToRoom::Note(note.to_owned())));
+    }
+
+    /// what the list of public rooms shows of this one, when the program opened it
+    pub fn show(&self, shown: Vec<u8>) {
+        if shown.len() <= SHOWN_MOST {
+            let _ = self.outbox.send(Out::Room(ToRoom::Show(shown)));
+        }
     }
 
     /// what came since the last call and from whom

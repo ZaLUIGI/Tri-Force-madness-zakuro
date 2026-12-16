@@ -14,7 +14,7 @@ use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::OsRng;
 
 use crate::code::{Code, RoomName, NAMES};
-use crate::{read, write, Ask, FromRoom, Listed, Mac, Member, Sent, ToRoom, BROADCAST, GRACE, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
+use crate::{read, write, Ask, FromRoom, Listed, Mac, Member, Sent, ToRoom, BROADCAST, SHOWN_MOST, GRACE, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
 
 /// what the server holds to, so it can share a small machine w/ other services
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +91,8 @@ struct Room {
     public: Option<[u8; 2]>,
     /// where those the opener sent away came from, kept out for as long as the room is open
     barred: Vec<IpAddr>,
+    /// what the opener shows of a public room in the list
+    shown: Vec<u8>,
 }
 
 /// a member, the stream they're written thru, and since when they're gone, if they are
@@ -236,6 +238,7 @@ impl House {
             opened: Instant::now(),
             public,
             barred: Vec::new(),
+            shown: Vec::new(),
         }));
         rooms.insert(name, room.clone());
         log::info!("a room opened, {} open", rooms.len());
@@ -257,6 +260,7 @@ impl House {
                     host: host.member.nickname.clone(),
                     members: members as u8,
                     most: self.limits.members as u8,
+                    shown: room.shown.clone(),
                 })
             })
             .collect();
@@ -580,6 +584,7 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
                         room.announce();
                     }
                 }
+                ToRoom::Show(shown) if room.opener == mac && room.public.is_some() && shown.len() <= SHOWN_MOST => room.shown = shown,
                 ToRoom::Note(note) => {
                     room.taken[index].member.note = note;
                     room.announce();
@@ -601,7 +606,7 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
                         room.announce();
                     }
                 }
-                ToRoom::SendAway { .. } | ToRoom::LetIn(_) | ToRoom::Hello { .. } => {}
+                ToRoom::SendAway { .. } | ToRoom::LetIn(_) | ToRoom::Hello { .. } | ToRoom::Show(_) => {}
                 ToRoom::Leave => leaving = true,
             }
         }
@@ -635,7 +640,7 @@ mod tests {
 
     #[test]
     fn a_room_waits_once_it_sent_more_than_its_share() {
-        let mut room = Room { name: RoomName::nth(0), opener: [0; 6], build: String::new(), taken: Vec::new(), next: 1, allowance: (1000.0, Instant::now()), opened: Instant::now(), public: None, barred: Vec::new() };
+        let mut room = Room { name: RoomName::nth(0), opener: [0; 6], build: String::new(), taken: Vec::new(), next: 1, allowance: (1000.0, Instant::now()), opened: Instant::now(), public: None, barred: Vec::new(), shown: Vec::new() };
         assert_eq!(room.spend(800, 1000), Duration::ZERO);
         let wait = room.spend(700, 1000);
         assert!(wait > Duration::from_millis(400) && wait < Duration::from_millis(600), "{wait:?}");

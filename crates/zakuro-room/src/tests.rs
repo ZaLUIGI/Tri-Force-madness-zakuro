@@ -222,7 +222,7 @@ fn public_rooms_are_listed_for_their_build_and_entered_from_the_list() {
     let _private = Connection::open_room(&address, "private", "a", false).unwrap();
     let _other = Connection::open_room(&address, "other", "b", true).unwrap();
     let listed = public_rooms(&address, "a").unwrap();
-    assert_eq!(listed, vec![Listed { code: host.code().to_owned(), host: "host".into(), members: 1, most: 4 }]);
+    assert_eq!(listed, vec![Listed { code: host.code().to_owned(), host: "host".into(), members: 1, most: 4, shown: Vec::new() }]);
     let guest = Connection::enter(&address, &listed[0].code, "guest", "a").unwrap();
     let (to_host, to_guest) = (host.link(), guest.link());
     to_host.send(guest.mac(), b"sealed all the same".to_vec());
@@ -240,4 +240,19 @@ fn a_member_sent_away_cant_come_back() {
     assert!(soon(|| !guest.open()));
     let again = Connection::enter(&address, host.code(), "again", "a").err().unwrap_or_default();
     assert!(again.contains("sent you away"), "{again}");
+}
+
+#[test]
+fn only_a_public_rooms_opener_shows_it_in_the_list() {
+    let (_server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a", true).unwrap();
+    let private = Connection::open_room(&address, "private", "a", false).unwrap();
+    let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
+    guest.link().show(b"not the opener".to_vec());
+    private.link().show(b"not public".to_vec());
+    host.link().show(b"the network".to_vec());
+    assert!(soon(|| public_rooms(&address, "a").unwrap()[0].shown == b"the network"));
+    host.link().show(vec![0; crate::SHOWN_MOST + 1]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(public_rooms(&address, "a").unwrap()[0].shown, b"the network");
 }

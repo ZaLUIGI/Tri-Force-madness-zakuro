@@ -1,7 +1,7 @@
 //! nwm::UDS, local wireless
 //! consoles find the networks others put up, join them and pass data, here thru a room instead of the air (see room)
 //! what goes between consoles is Zakuro's own, none of the 802.11 frames or their encryption, except the beacons a title reads itself
-//! w/o a room wireless is off, like when a player switches it off
+//! w/o a room wireless is off, like when a player switches it off, unless the program can open or enter one for the title (see online)
 
 use std::collections::VecDeque;
 
@@ -39,6 +39,10 @@ const BEACON_NANOS: u64 = 102_400_000;
 const SCAN_NANOS: u64 = 300_000_000;
 /// joining waits this long for the host
 const JOIN_NANOS: u64 = 5_000_000_000;
+/// a title waits this long for the program to open or enter a room, the room server may be far
+const ROOM_NANOS: u64 = 15_000_000_000;
+/// a hosted network shows in the room list again after a change once this much has gone by
+const SHOW_NANOS: u64 = 1_000_000_000;
 const MAX_BINDS: usize = 16;
 const MIN_RECEIVE_BUFFER: u32 = 0x5F4;
 const MAX_SEND: u32 = 0x5C6;
@@ -199,6 +203,43 @@ struct Joining {
     event: ObjectId,
     until: u64,
     spectator: bool,
+    /// the program is still entering the host's room, the Join goes once it's in
+    #[serde(skip)]
+    for_room: bool,
+}
+
+/// a title waiting on CreateNetwork2 for the program to open a room
+#[derive(Debug, Serialize, Deserialize)]
+struct Hosting {
+    thread: ThreadId,
+    event: ObjectId,
+    until: u64,
+    network: Vec<u8>,
+    passphrase: Vec<u8>,
+}
+
+/// what the program should do w/ a room for the title's wireless
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RoomWanted {
+    /// open one to host the network in, listed for anyone
+    Open,
+    /// come into the room w/ that code, its network is the one the title chose
+    Enter(String),
+}
+
+/// a hosted network as the list of public rooms shows it
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Shown {
+    mac: Mac,
+    channel: u8,
+    frame: Vec<u8>,
+}
+
+/// a network from the list of public rooms, scanned as if its beacon came, and its room's code
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Listed {
+    code: String,
+    shown: Shown,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -218,6 +259,21 @@ pub struct UdsState {
     beacons: VecDeque<Beacon>,
     next_beacon: Option<u64>,
     joining: Option<Joining>,
+    /// a room server is set, wireless works w/o a room and the program gets one when the title needs it
+    /// these stay out of states, which keep the layout they had b4
+    #[serde(skip)]
+    pub online: bool,
+    #[serde(skip)]
+    wanted: Option<RoomWanted>,
+    #[serde(skip)]
+    hosting: Option<Hosting>,
+    #[serde(skip)]
+    listed: Vec<Listed>,
+    /// what the room list last got told of the network hosted, and when it may be told again
+    #[serde(skip)]
+    shown: Vec<u8>,
+    #[serde(skip)]
+    next_show: u64,
 }
 
 impl UdsState {
@@ -232,7 +288,7 @@ impl UdsState {
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     // w/o a room wireless is off, like the offline answer has it, unless a title already started on it in one
-    if !system.services.uds.initialized && system.room.as_ref().is_none_or(|room| !room.open()) {
+    if !system.services.uds.initialized && !system.services.uds.online && system.room.as_ref().is_none_or(|room| !room.open()) {
         return false;
     }
     let command = header.command_id();
@@ -265,6 +321,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let size = word(system, 1).min(0xFF) as usize;
             let pointer = word(system, 5);
             let passphrase = read(system, pointer, size);
+            if system.services.uds.online && system.room.as_ref().is_none_or(|room| !room.open()) {
+                wait_for_room(system, buffer, network, passphrase);
+                return true;
+            }
             let code = host(system, network, passphrase);
             reply_result(system, buffer, command, code);
         }
@@ -598,22 +658,114 @@ fn join(system: &mut System, buffer: &CommandBuffer, network: Vec<u8>, passphras
     // what the title finds if the host never answers
     reply_result(system, buffer, 0x001E, result(TIMEOUT, Summary::Canceled, Level::Status));
     let Some(thread) = system.kernel.current_thread else { return };
-    if system.room.as_ref().is_none_or(|room| !room.open()) {
-        return;
+    let mut wait = nanos_to_ticks(JOIN_NANOS);
+    let for_room = system.room.as_ref().is_none_or(|room| !room.open());
+    if for_room {
+        let uds = &mut system.services.uds;
+        let Some(code) = uds.listed.iter().find(|listed| listed.shown.mac == host).map(|listed| listed.code.clone()).filter(|_| uds.online) else {
+            return;
+        };
+        uds.wanted = Some(RoomWanted::Enter(code));
+        wait += nanos_to_ticks(ROOM_NANOS);
+    } else {
+        let node = system.services.uds.node.clone();
+        send(system, host, &Wireless::Join { network_id, spectator, passphrase: passphrase.clone(), node });
     }
-    let node = system.services.uds.node.clone();
-    send(system, host, &Wireless::Join { network_id, spectator, passphrase, node });
     let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS join")));
     system.kernel.objects.add_ref(event);
     let tick = system.cpu.cycles;
-    let wait = nanos_to_ticks(JOIN_NANOS);
     system.kernel.begin_wait(vec![event], false, Some(wait), tick);
     let uds = &mut system.services.uds;
     uds.network = network;
     uds.host = Some(host);
+    if for_room {
+        uds.passphrase = passphrase;
+    }
     uds.status.status = CONNECTING;
-    uds.joining = Some(Joining { thread, event, until: tick + wait, spectator });
+    uds.joining = Some(Joining { thread, event, until: tick + wait, spectator, for_room });
     log::info!("uds: joining network {network_id:08X} of {}", mac_text(&host));
+}
+
+/// CreateNetwork2 w/ no room yet, the title waits while the program opens one, and fails as w/o wireless if it can't
+fn wait_for_room(system: &mut System, buffer: &CommandBuffer, network: Vec<u8>, passphrase: Vec<u8>) {
+    reply_result(system, buffer, 0x001D, result(NOT_AUTHORIZED, Summary::InvalidState, Level::Status));
+    let Some(thread) = system.kernel.current_thread else { return };
+    let event = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, "UDS room")));
+    system.kernel.objects.add_ref(event);
+    let tick = system.cpu.cycles;
+    let wait = nanos_to_ticks(ROOM_NANOS);
+    system.kernel.begin_wait(vec![event], false, Some(wait), tick);
+    let uds = &mut system.services.uds;
+    uds.hosting = Some(Hosting { thread, event, until: tick + wait, network, passphrase });
+    uds.wanted = Some(RoomWanted::Open);
+    log::info!("uds: the title hosts a network, waiting for a room");
+}
+
+/// what the program should do w/ a room for the title, asked once a frame, see online
+pub fn room_wanted(system: &mut System) -> Option<RoomWanted> {
+    system.services.uds.wanted.take()
+}
+
+/// the program is in the room the title needed, system.room set: the hosted network goes up, or the Join goes out
+pub fn room_ready(system: &mut System) {
+    if let Some(hosting) = system.services.uds.hosting.take() {
+        let code = host(system, hosting.network, hosting.passphrase);
+        let tls = system.kernel.thread(hosting.thread).tls;
+        reply_result(system, &CommandBuffer::new(tls), 0x001D, code);
+        system.kernel.signal_event(hosting.event);
+        system.kernel.objects.release(hosting.event);
+    }
+    let uds = &mut system.services.uds;
+    let Some(joining) = uds.joining.as_mut().filter(|joining| joining.for_room) else { return };
+    joining.for_room = false;
+    joining.until = system.cpu.cycles + nanos_to_ticks(JOIN_NANOS);
+    let (Some(host), spectator) = (uds.host, joining.spectator) else { return };
+    let message = Wireless::Join { network_id: uds.network_id(), spectator, passphrase: std::mem::take(&mut uds.passphrase), node: uds.node.clone() };
+    send(system, host, &message);
+}
+
+/// the program couldn't open or enter the room, the title's call fails the way it would w/ wireless off
+pub fn room_failed(system: &mut System) {
+    if let Some(hosting) = system.services.uds.hosting.take() {
+        system.kernel.signal_event(hosting.event);
+        system.kernel.objects.release(hosting.event);
+    }
+    if system.services.uds.joining.as_ref().is_some_and(|joining| joining.for_room) {
+        end(system, NOT_CONNECTED, system.services.uds.status.reason);
+    }
+}
+
+/// the public rooms' networks, by code and what each room shows, for the title's scans while it's in no room
+pub fn take_listed(system: &mut System, rooms: Vec<(String, Vec<u8>)>) {
+    system.services.uds.listed = rooms
+        .into_iter()
+        .filter_map(|(code, shown)| Some(Listed { code, shown: postcard::from_bytes(&shown).ok()? }))
+        .collect();
+}
+
+/// the title's wireless is on and in no network, it may scan any moment
+pub fn looking(system: &System) -> bool {
+    let uds = &system.services.uds;
+    uds.initialized && uds.status.status == NOT_CONNECTED && uds.hosting.is_none()
+}
+
+/// the title hosts or joins a network, or waits to
+pub fn network_up(system: &System) -> bool {
+    let uds = &system.services.uds;
+    uds.hosting.is_some() || uds.joining.is_some() || matches!(uds.status.status, HOST | CONNECTING | CLIENT | SPECTATOR)
+}
+
+/// gives up on a room or a host that took too long
+fn waited_too_long(system: &mut System) {
+    let now = system.cpu.cycles;
+    if system.services.uds.hosting.as_ref().is_some_and(|hosting| hosting.until <= now) {
+        log::info!("uds: no room came for the network");
+        room_failed(system);
+    }
+    if system.services.uds.joining.as_ref().is_some_and(|joining| joining.until <= now) {
+        log::info!("uds: the host never answered");
+        end(system, NOT_CONNECTED, system.services.uds.status.reason);
+    }
 }
 
 /// leaves the network the console's in, or ends the one it hosts
@@ -625,6 +777,10 @@ fn leave(system: &mut System) {
             for mac in clients {
                 send(system, mac, &Wireless::Leave);
             }
+            if let Some(room) = &system.room {
+                room.show(Vec::new());
+            }
+            system.services.uds.shown.clear();
             log::debug!("uds: the network is down");
         }
         CLIENT | SPECTATOR | CONNECTING => {
@@ -736,6 +892,12 @@ fn scan(system: &mut System, pointer: u32, size: u32, wanted: Mac) {
             true
         }
     });
+    for listed in &uds.listed {
+        let shown = &listed.shown;
+        if (wanted == BROADCAST || shown.mac == wanted) && taken.iter().all(|(mac, ..)| *mac != shown.mac) {
+            taken.push((shown.mac, shown.channel, shown.frame.clone()));
+        }
+    }
     let mut out = vec![0u8; 0xC];
     let mut count = 0u32;
     for (mac, channel, frame) in taken {
@@ -841,6 +1003,7 @@ fn mac_text(mac: &Mac) -> String {
 
 /// what came thru the room, the beacon due, and a join that took too long
 pub fn tick(system: &mut System) {
+    waited_too_long(system);
     let Some(room) = system.room.clone() else { return };
     for (from, body) in room.receive() {
         match postcard::from_bytes::<Wireless>(&body) {
@@ -865,12 +1028,17 @@ pub fn tick(system: &mut System) {
     if let Some(at) = uds.next_beacon.filter(|&at| at <= now) {
         let period = nanos_to_ticks(BEACON_NANOS);
         uds.next_beacon = Some(at + period * ((now - at) / period + 1));
-        let message = Wireless::Beacon { channel: uds.network[6], frame: beacon(&uds.network, &uds.peers) };
-        send(system, BROADCAST, &message);
-    }
-    if system.services.uds.joining.as_ref().is_some_and(|joining| joining.until <= now) {
-        log::info!("uds: the host never answered");
-        end(system, NOT_CONNECTED, system.services.uds.status.reason);
+        let (channel, frame) = (uds.network[6], beacon(&uds.network, &uds.peers));
+        // the room server only lists it for a public room's opener
+        if uds.next_show <= now {
+            let shown = postcard::to_allocvec(&Shown { mac: room.mac(), channel, frame: frame.clone() }).unwrap_or_default();
+            if shown != uds.shown {
+                uds.next_show = now + nanos_to_ticks(SHOW_NANOS);
+                room.show(shown.clone());
+                uds.shown = shown;
+            }
+        }
+        send(system, BROADCAST, &Wireless::Beacon { channel, frame });
     }
 }
 
@@ -1171,5 +1339,60 @@ mod tests {
         words.extend([0u32; 10]);
         words.extend([0x400, 0, 0]);
         assert_eq!(request(&mut system, &buffer, &words), zakuro_common::result::errors::UDS_WIRELESS_OFF.0);
+    }
+
+    /// w/ a room server set, a title hosting w/ no room waits for the program to open one, then hosts in it
+    #[test]
+    fn hosting_waits_for_a_room() {
+        let (mut system, buffer) = console(Link::pair().0);
+        system.room = None;
+        system.services.uds.online = true;
+        initialize(&mut system, &buffer, 'H');
+        let mut network = vec![0u8; NETWORK_SIZE];
+        network[0x18..0x1C].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+        network[0x1D] = 4;
+        system.memory.write_bytes(0x0800_0000, &network);
+        let passphrase = Descriptor::static_buffer(8, 0);
+        let refused = result(NOT_AUTHORIZED, Summary::InvalidState, Level::Status);
+        assert_eq!(request(&mut system, &buffer, &[0x001D_0044, 8, Descriptor::static_buffer(0x108, 1), 0x0800_0000, passphrase, 0x0800_0200]), refused);
+        assert_eq!(room_wanted(&mut system), Some(RoomWanted::Open));
+        assert!(network_up(&system));
+        let (link, _other) = Link::pair();
+        let mac = link.mac();
+        system.room = Some(link);
+        room_ready(&mut system);
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        assert_eq!(system.services.uds.status.status, HOST);
+        assert_eq!(&system.services.uds.network[0..6], &mac);
+    }
+
+    /// a network from the room list shows in a scan, and joining it asks for its room
+    #[test]
+    fn a_listed_network_is_scanned_and_its_room_entered() {
+        let (mut system, buffer) = console(Link::pair().0);
+        system.room = None;
+        system.services.uds.online = true;
+        initialize(&mut system, &buffer, 'C');
+        let shown = Shown { mac: [2, 0x5A, 0x4B, 0, 0, 9], channel: 11, frame: vec![1, 2, 3] };
+        take_listed(&mut system, vec![("CODE".into(), postcard::to_allocvec(&shown).unwrap()), ("BAD".into(), vec![0xFF])]);
+        assert!(looking(&system));
+        let mut scan = vec![0x000F_0404, 0x1000];
+        scan.extend([0u32; 13]);
+        scan[4] = 0xFFFF_FFFF;
+        scan[5] = 0xFFFF;
+        scan.extend([0xABCD, 7, 0, 0, (0x1000 << 4) | 12, 0x0800_1000]);
+        assert_eq!(request(&mut system, &buffer, &scan), 0);
+        let mut reply = vec![0u8; 0x40];
+        system.memory.read_bytes(0x0800_1000, &mut reply);
+        assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), 1);
+        assert_eq!(&reply[0xC + 8..0xC + 14], &shown.mac);
+        let mut network = vec![0u8; NETWORK_SIZE];
+        network[0..6].copy_from_slice(&shown.mac);
+        system.memory.write_bytes(0x0800_0000, &network);
+        let passphrase = Descriptor::static_buffer(8, 0);
+        request(&mut system, &buffer, &[0x001E_0184, 1, 8, Descriptor::static_buffer(0x108, 1), 0x0800_0000, passphrase, 0x0800_0200]);
+        assert_eq!(room_wanted(&mut system), Some(RoomWanted::Enter("CODE".into())));
+        room_failed(&mut system);
+        assert!(!network_up(&system));
     }
 }
