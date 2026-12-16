@@ -195,7 +195,7 @@ impl Seats {
 }
 
 /// this computer's address on its own network, the one others there join a room here with
-fn local_address() -> Option<std::net::IpAddr> {
+pub fn local_address() -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     // connecting a UDP socket sends nothing, it only picks the way out, and so the address it leaves from
     socket.connect("192.0.2.1:9").ok()?;

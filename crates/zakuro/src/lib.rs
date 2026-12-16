@@ -116,6 +116,27 @@ pub trait GameOverlay {
     fn overrides(&self) -> Option<Overrides> {
         None
     }
+
+    /// told the game's file as it starts
+    fn game_file(&mut self, _path: &Path) {}
+
+    /// told where a friend would join the room the player just joined, none when they leave it
+    fn room_joined(&mut self, _invite: Option<RoomInvite>) {}
+
+    /// asked between frames, even w/ no game running, a room to join in place of the one the player's in
+    fn join_room(&mut self) -> Option<RoomInvite> {
+        None
+    }
+}
+
+/// a room as a friend joins it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomInvite {
+    /// `host:port`, this computer's address on its network when the room is here
+    pub address: String,
+    pub password: String,
+    /// the room is this program's own, opened by the player
+    pub hosting: bool,
 }
 
 /// where the bottom screen shows on the window, for a GameOverlay drawing over it
@@ -857,8 +878,10 @@ impl App {
         let program_id = known.or_else(|| Some(zakuro_fs::Title::load(path).ok()?.program_id()));
         self.active = self.settings.for_game(program_id);
         let started = self.start_game(path);
-        if started.is_err() {
-            self.active = self.settings.clone();
+        match (&started, &mut self.overlay) {
+            (Ok(()), Some(overlay)) => overlay.game_file(path),
+            (Ok(()), None) => {}
+            (Err(_), _) => self.active = self.settings.clone(),
         }
         self.apply_layout();
         started
@@ -1549,6 +1572,11 @@ impl App {
             self.leave_room();
             self.menus.message = Some("The room closed, or the connection to it was lost.".into());
         }
+        if let Some(invite) = self.overlay.as_mut().and_then(|overlay| overlay.join_room()) {
+            self.leave_room();
+            self.menus.room_password = invite.password;
+            self.join_room(&invite.address);
+        }
         self.download_play();
 
         // a game waiting on its keyboard waits for the user, not running
@@ -1764,13 +1792,35 @@ impl App {
             Ok(room) => {
                 self.room = Some(room);
                 self.link_room();
+                let invite = self.invite_address(address).map(|address| RoomInvite { address, password, hosting: self.room_server.is_some() });
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.room_joined(invite);
+                }
             }
             Err(error) => self.menus.message = Some(format!("Could not join the room, {error}.")),
         }
     }
 
+    /// where a friend joins the room joined at address: its name for this computer, when the room is here, is no use to them
+    fn invite_address(&self, address: &str) -> Option<String> {
+        use std::net::{SocketAddr, ToSocketAddrs};
+        if let Some(server) = &self.room_server {
+            return Some(server.address().unwrap_or_else(|| format!("127.0.0.1:{}", server.port())));
+        }
+        let target = address.trim().to_socket_addrs().ok()?.min_by_key(SocketAddr::is_ipv6)?;
+        if !target.ip().is_loopback() {
+            return Some(address.trim().to_owned());
+        }
+        Some(SocketAddr::new(zakuro_core::room::local_address()?, target.port()).to_string())
+    }
+
     /// leaves the room, and closes it when it's this program's
     fn leave_room(&mut self) {
+        if self.room.is_some() {
+            if let Some(overlay) = &mut self.overlay {
+                overlay.room_joined(None);
+            }
+        }
         self.dlp_guest = None;
         self.room = None;
         self.room_server = None;
