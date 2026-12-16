@@ -131,6 +131,8 @@ fn read<T: DeserializeOwned>(stream: &mut impl Read) -> std::io::Result<T> {
 /// a room this program holds open for others
 pub struct Server {
     port: u16,
+    /// where others on this computer's network reach it
+    here: Option<std::net::IpAddr>,
     stop: Arc<AtomicBool>,
     seats: Arc<Mutex<Seats>>,
 }
@@ -190,6 +192,14 @@ impl Seats {
             self.announce();
         }
     }
+}
+
+/// this computer's address on its own network, the one others there join a room here with
+fn local_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // connecting a UDP socket sends nothing, it only picks the way out, and so the address it leaves from
+    socket.connect("192.0.2.1:9").ok()?;
+    socket.local_addr().ok().map(|address| address.ip()).filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
 /// a number no one guesses, for coming back to a seat
@@ -263,11 +273,16 @@ impl Server {
             }
         })?;
         log::info!("room {name} open on port {port}");
-        Ok(Server { port, stop, seats })
+        Ok(Server { port, here: local_address(), stop, seats })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// the address others on this computer's network join with, `ip:port`
+    pub fn address(&self) -> Option<String> {
+        self.here.map(|ip| SocketAddr::new(ip, self.port).to_string())
     }
 
     pub fn members(&self) -> Vec<Member> {
@@ -505,7 +520,8 @@ impl Connection {
         let target = address
             .to_socket_addrs()
             .map_err(|error| format!("{address} is not an address, {error}"))?
-            .next()
+            // rooms listen on IPv4, and a name often gives its IPv6 address first
+            .min_by_key(SocketAddr::is_ipv6)
             .ok_or_else(|| format!("{address} is not an address"))?;
         let hello = ToRoom::Hello { version: VERSION, nickname: nickname.to_owned(), password: password.to_owned(), build: build.to_owned(), rejoin: None };
         let Welcomed { stream, mac, room, key, .. } = greet(&target, &hello).map_err(|error| match error {
@@ -718,6 +734,18 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a room is reached at the address it gives for this computer's network, not only at localhost
+    #[test]
+    fn a_room_is_reached_at_its_network_address() {
+        let server = Server::start(0, "test", "", 4).unwrap();
+        // a computer on no network has no such address
+        let Some(address) = server.address() else { return };
+        let member = Connection::join(&address, "near", "", "a").unwrap();
+        assert!(member.open());
+        let named = Connection::join(&format!("localhost:{}", server.port()), "named", "", "a").unwrap();
+        assert!(named.open(), "a room is reached by a name that gives an IPv6 address first");
+    }
 
     /// two room members get their own addrs, see each other, and what one sends (direct or to everyone) reaches only the other
     #[test]

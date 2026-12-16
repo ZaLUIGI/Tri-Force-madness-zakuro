@@ -154,6 +154,32 @@ pub fn run(linked: Option<Linked>) {
     run_with(linked, None)
 }
 
+/// holds a room open until the program is closed, saying who comes and goes
+fn serve_room(port: u16) {
+    let server = match zakuro_core::room::Server::start(port, "Room server", "", 16) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("zakuro: the room could not be opened on port {port}, {error}");
+            std::process::exit(1);
+        }
+    };
+    let port = server.port();
+    println!("The room is open on port {port}. Keep this window open while you play.");
+    if let Some(address) = server.address() {
+        println!("Players on this network join with {address}.");
+    }
+    println!("Over the internet they join with this computer's public address and port {port}, once the router lets that port through.");
+    let mut members = Vec::new();
+    loop {
+        let now: Vec<String> = server.members().into_iter().map(|member| member.nickname).collect();
+        if now != members {
+            println!("In the room: {}", if now.is_empty() { "nobody".to_owned() } else { now.join(", ") });
+            members = now;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// runs the emulator like run does, w/ an overlay over the game
 pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     report::init();
@@ -165,6 +191,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
             std::process::exit(2);
         }
     };
+    if let Some(port) = options.room_server {
+        serve_room(port);
+        return;
+    }
     let own_settings = options.settings.as_ref().is_some_and(|file| settings::use_file(PathBuf::from(file)));
     let mut settings = Settings::load();
     // a window w/ settings of its own is a console of its own
@@ -1904,6 +1934,7 @@ impl App {
                     })
                     .collect(),
                 port: self.room_server.as_ref().map(|server| server.port()),
+                address: self.room_server.as_ref().and_then(|server| server.address()),
             }
         });
         let cheats = self.game.as_ref().filter(|_| self.menus.cheats_open).map(|game| {

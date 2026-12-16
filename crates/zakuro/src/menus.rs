@@ -119,6 +119,8 @@ pub struct RoomView {
     pub members: Vec<(String, String, Option<u16>)>,
     /// the port of the room this program holds open, when it's its own
     pub port: Option<u16>,
+    /// the address others on this network join that room with
+    pub address: Option<String>,
     /// Download Play, while no game runs
     pub download_play: Option<DlpView>,
 }
@@ -604,7 +606,12 @@ impl Menus {
                 Some(room) => {
                     ui.label(RichText::new(format!("In the room {}", room.name)).strong());
                     if let Some(port) = room.port {
-                        ui.label(format!("Open on port {port}. Others join with this computer's address and that port. Over the internet the router has to let that port through."));
+                        match &room.address {
+                            Some(address) => ui.label(format!(
+                                "Open on port {port}. Others on this network join with {address}. Over the internet they join with this computer's public address, once the router lets port {port} through."
+                            )),
+                            None => ui.label(format!("Open on port {port}. Others join with this computer's address and that port. Over the internet the router has to let that port through.")),
+                        };
                     }
                     ui.add_space(4.0);
                     for (nickname, game, ping) in &room.members {

@@ -46,6 +46,8 @@ pub struct Options {
     pub room_host: bool,
     /// join the room at this address
     pub room: Option<String>,
+    /// hold a room open on this port and run nothing else, for a PC everyone can reach
+    pub room_server: Option<u16>,
     /// this console's name, instead of the settings', which also gives it its own console id
     pub nick: Option<String>,
 }
@@ -91,6 +93,8 @@ options:
   --state-load <file>              start the game from a state saved to file
   --room-host                      open a room on the settings' port and join it
   --room <host:port>               join the room at that address
+  --room-server <port>             hold a room open on that port, with no game or
+                                   window, for players who all join it with --room
   --nick <name>                    this console's name and its own console id, so
                                    several instances on one PC tell each other apart
   --data <dir>                     where saves live (default: the system's
@@ -128,6 +132,7 @@ pub fn parse() -> Result<Options, String> {
         state_load: None,
         room_host: false,
         room: None,
+        room_server: None,
         nick: None,
     };
 
@@ -181,6 +186,10 @@ pub fn parse() -> Result<Options, String> {
             "--state-load" => options.state_load = Some(args.next().ok_or("--state-load needs a file")?),
             "--room-host" => options.room_host = true,
             "--room" => options.room = Some(args.next().ok_or("--room needs an address")?),
+            "--room-server" => {
+                let port = args.next().and_then(|v| v.parse().ok());
+                options.room_server = Some(port.ok_or("--room-server needs a port")?);
+            }
             "--nick" => options.nick = Some(args.next().ok_or("--nick needs a name")?),
             "--fast-forward" => {
                 let times = args.next().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n >= 2);
