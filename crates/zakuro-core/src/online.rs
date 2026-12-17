@@ -16,12 +16,17 @@ const LIST_SLOWEST: Duration = Duration::from_secs(15);
 /// a room opened for the title is left once its wireless has been down this long, the title may start it again soon
 const DOWN_FOR: Duration = Duration::from_secs(10);
 
+/// the room server's words for a member w/ a nickname already in the room
+pub const NICKNAME_TAKEN: &str = "someone in the room has that nickname";
+
 /// what the program does w/ its room after a frame
 pub enum RoomChange {
     /// it's in this room now, opened or entered for the title, system.room already goes thru it
     Joined(Connection),
     /// the room opened for the title isn't needed anymore
     Leave,
+    /// the room couldn't be opened or entered, why as the room server or the network said
+    Failed(String),
 }
 
 pub struct GameRooms {
@@ -127,7 +132,7 @@ impl GameRooms {
                 // the server may have moved
                 self.address = None;
                 uds::room_failed(system);
-                None
+                Some(RoomChange::Failed(error))
             }
         }
     }
@@ -183,5 +188,20 @@ impl GameRooms {
             self.down_since = None;
             RoomChange::Leave
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the program tells the player to change their name by these words, so the server has to say them
+    #[test]
+    fn a_nickname_already_in_the_room_is_refused_in_the_servers_words() {
+        let server = crate::room::Server::start(0, Default::default(), None).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let opened = Connection::open_room(&address, "Linkle", "test", false).unwrap();
+        let refused = Connection::enter(&address, opened.code(), "Linkle", "test").err();
+        assert_eq!(refused.as_deref(), Some(NICKNAME_TAKEN));
     }
 }

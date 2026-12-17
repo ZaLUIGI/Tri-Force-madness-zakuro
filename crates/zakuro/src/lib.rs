@@ -45,6 +45,7 @@ pub use zakuro_core::services::hid::{InputState, PadState};
 pub use zakuro_core::recompiled::{Linked, GENERATION};
 pub use egui;
 pub use zakuro_core::room;
+pub use zakuro_core::online::NICKNAME_TAKEN;
 pub use zakuro_fs::Title;
 pub use program_code::Overrides;
 pub use zakuro_gpu::recolor;
@@ -135,6 +136,9 @@ pub trait GameOverlay {
 
     /// told how a friend would come into the room the player just joined, none when they leave it
     fn room_joined(&mut self, _invite: Option<RoomInvite>) {}
+
+    /// told when the game's own menus couldn't open or enter a room, why as the room server or the network said
+    fn room_failed(&mut self, _reason: &str) {}
 
     /// asked between frames, even w/ no game running, a room to join in place of the one the player's in
     fn join_room(&mut self) -> Option<RoomInvite> {
@@ -1894,6 +1898,11 @@ impl App {
         match rooms.frame(&mut game.system, server.as_deref(), in_room) {
             Some(zakuro_core::online::RoomChange::Joined(room)) => self.in_room(room),
             Some(zakuro_core::online::RoomChange::Leave) => self.leave_room(),
+            Some(zakuro_core::online::RoomChange::Failed(reason)) => {
+                if let Some(overlay) = &mut self.overlay {
+                    overlay.room_failed(&reason);
+                }
+            }
             None => {}
         }
     }
