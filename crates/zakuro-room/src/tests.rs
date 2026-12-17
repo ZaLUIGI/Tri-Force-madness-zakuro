@@ -80,7 +80,7 @@ fn rooms_turn_away_other_builds_and_taken_nicknames() {
     assert!(other.contains("plays on a and you have b"), "{other}");
     let same = Connection::enter(&address, host.code(), "host", "a").err().unwrap_or_default();
     assert!(same.contains("that nickname"), "{same}");
-    let unknown = Connection::enter(&address, "ACORN-APPLE-APPLE-00", "lost", "a").err().unwrap_or_default();
+    let unknown = Connection::enter(&address, "222222", "lost", "a").err().unwrap_or_default();
     assert!(unknown.contains("no room has that code") || unknown.contains("the code is wrong"), "{unknown}");
     assert!(Connection::enter(&address, "not a code", "lost", "a").is_err());
 }
@@ -180,9 +180,9 @@ fn hello(address: &str, ask: Ask, rejoin: Option<Rejoin>) -> (TcpStream, FromRoo
 fn made_up_rejoins_cost_tries_and_tell_nothing() {
     let (_server, address) = server(Limits { tries_per_minute: 3, ..Limits::default() });
     let host = Connection::open_room(&address, "host", "a", false).unwrap();
-    let name = host.code().split('-').next().unwrap().to_owned() + "-" + host.code().rsplit('-').next().unwrap();
+    let name = host.code()[..3].to_owned();
     let rejoin = Some(Rejoin { mac: host.mac(), key: 1, received: 0 });
-    let answers: Vec<String> = [Ask::Enter(name), Ask::Enter("ACORN-00".into()), Ask::Enter("ACORN-01".into())]
+    let answers: Vec<String> = [Ask::Enter(name), Ask::Enter("222".into()), Ask::Enter("223".into())]
         .into_iter()
         .map(|ask| match hello(&address, ask, rejoin).1 {
             FromRoom::Refused(reason) => reason,
@@ -199,7 +199,7 @@ fn someone_with_only_the_room_name_is_kept_from_the_room() {
     let (server, address) = server(Limits::default());
     let host = Connection::open_room(&address, "host", "a", false).unwrap();
     let guest = Connection::enter(&address, host.code(), "guest", "a").unwrap();
-    let name = host.code().split('-').next().unwrap().to_owned() + "-" + host.code().rsplit('-').next().unwrap();
+    let name = host.code()[..3].to_owned();
     let (mut stranger, welcome) = hello(&address, Ask::Enter(name), None);
     assert!(matches!(welcome, FromRoom::Welcome { .. }));
     write(&mut stranger, &ToRoom::Note("look at me".into())).unwrap();

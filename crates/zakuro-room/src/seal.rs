@@ -1,6 +1,6 @@
 //! what keeps a room's traffic between its members, though the room server passes it along
 //! - whoever opens a room makes a random key for it
-//! - a member coming in proves to the opener, w/ SPAKE2 over the code's password words, that they were given the code,
+//! - a member coming in proves to the opener, w/ SPAKE2 over the code's password, that they were given the code,
 //!   and gets the room's key sealed w/ what SPAKE2 agreed; someone guessing gets one try per join, and the opener sees it
 //! - every packet then goes sealed w/ the room's key, XChaCha20-Poly1305, and each member's packets are numbered, so one
 //!   read, changed, made up or sent again by anyone without the key is dropped
@@ -50,11 +50,12 @@ fn tagged(kind: u8, bytes: &[u8]) -> Vec<u8> {
     body
 }
 
-/// a room code's two password words, picked at random
+/// a room code's password, picked at random, the 15 bits its three letters hold
 pub fn random_password() -> [u8; 2] {
-    let mut words = [0u8; 2];
-    OsRng.fill_bytes(&mut words);
-    words
+    let mut password = [0u8; 2];
+    OsRng.fill_bytes(&mut password);
+    password[1] &= 0x7F;
+    password
 }
 
 /// a member's half of SPAKE2, both sides run the same

@@ -1,39 +1,17 @@
-//! room codes, like GREEN-OWL-LAMP-42, that players read out or paste
-//! the first word and the number find the room on the room server, the two between them are the password its members
-//! meet with, which never leaves their programs
+//! room codes, like K7MQ2X, that players read out or paste
+//! the first three letters find the room on the room server, the last three are the password its members meet with,
+//! which never leaves their programs
 
 use std::fmt;
 
-/// 256 words, so each one is a byte, short and unlike each other to read out
-const WORDS: [&str; 256] = [
-    "acorn", "amber", "anchor", "apple", "arch", "arrow", "ash", "aspen", "badge", "bake", "bamboo", "banjo", "barn", "basil",
-    "beach", "beacon", "bean", "bear", "bell", "berry", "birch", "bison", "blade", "bloom", "boat", "bolt", "bone", "boot",
-    "bow", "brick", "bridge", "brook", "broom", "bubble", "bucket", "bud", "bunny", "cabin", "cactus", "cake", "camel",
-    "candle", "canoe", "canyon", "cape", "cargo", "carrot", "castle", "cedar", "chalk", "charm", "cherry", "chess", "chime",
-    "cider", "clay", "cliff", "cloud", "clover", "coast", "cobra", "comet", "coral", "corn", "cotton", "crab", "crane",
-    "crown", "cub", "cupid", "daisy", "dawn", "deer", "delta", "desert", "diver", "dove", "dragon", "drum", "dune", "eagle",
-    "echo", "elk", "ember", "emerald", "falcon", "fern", "ferry", "fig", "finch", "flag", "flame", "flint", "flute", "fog",
-    "forest", "fox", "frog", "frost", "garden", "gecko", "gem", "ginger", "glade", "globe", "goat", "gold", "goose", "grape",
-    "grove", "gull", "harbor", "harp", "hawk", "hazel", "heron", "hill", "honey", "hood", "horn", "iris", "island", "ivory",
-    "ivy", "jade", "jam", "jelly", "jewel", "kayak", "kelp", "kettle", "key", "kite", "koala", "lagoon", "lake", "lamp",
-    "lantern", "lark", "lava", "leaf", "lemon", "lily", "lime", "lion", "lotus", "lynx", "maple", "marble", "marsh",
-    "meadow", "melon", "mint", "mist", "moon", "moose", "moss", "moth", "mule", "nest", "nova", "oak", "oasis", "ocean",
-    "olive", "onyx", "opal", "orbit", "orchid", "otter", "owl", "palm", "panda", "pansy", "parrot", "peach", "pearl",
-    "pebble", "pepper", "petal", "pine", "plum", "polar", "pond", "poppy", "prism", "pumpkin", "quail", "quartz", "quill",
-    "rabbit", "radish", "rain", "raven", "reef", "ridge", "river", "robin", "rocket", "rose", "ruby", "sage", "sail",
-    "salmon", "sand", "seal", "shell", "shore", "silver", "sky", "sled", "slope", "snow", "sparrow", "spice", "spruce",
-    "star", "stone", "storm", "stream", "sun", "swan", "thistle", "thorn", "thunder", "tiger", "timber", "toad", "topaz",
-    "torch", "tulip", "tundra", "turtle", "valley", "velvet", "violet", "volcano", "wagon", "walnut", "whale", "wheat",
-    "willow", "wind", "wing", "winter", "wolf", "wren", "yak", "yarn", "zebra", "zinc", "bridle", "cobalt", "tide", "vine",
-    "hare",
-];
+/// the letters a code is written in: no 0 or O, no 1 or I, so none is read as another
+const LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// letters in a room's name and in its password, each half of a code
+const HALF: usize = 3;
+/// rooms the server can name at once, every three letters
+pub const NAMES: usize = 1 << (5 * HALF);
 
-/// how many numbers a room's name takes, two digits
-const NUMBERS: u16 = 100;
-/// rooms the server can name at once, every first word w/ every number
-pub const NAMES: usize = WORDS.len() * NUMBERS as usize;
-
-/// what the room server knows a room by, its first word and number
+/// what the room server knows a room by, a code's first three letters
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RoomName(u16);
 
@@ -43,27 +21,18 @@ impl RoomName {
         RoomName((n % NAMES) as u16)
     }
 
-    /// as it goes to the server, GREEN-42
+    /// as it goes to the server, K7M
     pub fn text(self) -> String {
-        format!("{}-{:02}", WORDS[(self.0 / NUMBERS) as usize].to_uppercase(), self.0 % NUMBERS)
+        written(self.0)
     }
 
     pub fn parse(text: &str) -> Option<RoomName> {
-        let parts = split(text);
-        match parts.as_slice() {
-            [word, number] => Some(RoomName::of(word, number)?),
-            _ => None,
-        }
-    }
-
-    fn of(word: &str, number: &str) -> Option<RoomName> {
-        let word = word_index(word)? as u16;
-        let number: u16 = number.parse().ok().filter(|value| *value < NUMBERS && number.len() <= 2)?;
-        Some(RoomName(word * NUMBERS + number))
+        let letters = letters(text)?;
+        (letters.len() == HALF).then(|| RoomName(value(&letters)))
     }
 }
 
-/// a whole code: the room's name and the two password words
+/// a whole code: the room's name and its password
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Code {
     pub room: RoomName,
@@ -71,33 +40,43 @@ pub struct Code {
 }
 
 impl Code {
-    /// reads a code as a player types it: any case, words split by dashes or spaces
+    /// reads a code as a player types it: any case, w/ dashes or spaces anywhere
     pub fn parse(text: &str) -> Option<Code> {
-        let parts = split(text);
-        let [first, one, two, number] = parts.as_slice() else { return None };
-        Some(Code { room: RoomName::of(first, number)?, password: [word_index(one)?, word_index(two)?] })
+        let letters = letters(text)?;
+        if letters.len() != 2 * HALF {
+            return None;
+        }
+        let (room, password) = letters.split_at(HALF);
+        Some(Code { room: RoomName(value(room)), password: value(password).to_le_bytes() })
     }
 
     /// what the members meet with, never sent anywhere
     pub fn secret(&self) -> Vec<u8> {
-        format!("{}-{}", WORDS[self.password[0] as usize], WORDS[self.password[1] as usize]).into_bytes()
+        written(u16::from_le_bytes(self.password)).into_bytes()
     }
 }
 
 impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let (word, number) = ((self.room.0 / NUMBERS) as usize, self.room.0 % NUMBERS);
-        let [one, two] = self.password.map(|index| WORDS[index as usize].to_uppercase());
-        write!(f, "{}-{one}-{two}-{number:02}", WORDS[word].to_uppercase())
+        write!(f, "{}{}", self.room.text(), written(u16::from_le_bytes(self.password)))
     }
 }
 
-fn split(text: &str) -> Vec<&str> {
-    text.split(|c: char| c == '-' || c.is_whitespace()).filter(|part| !part.is_empty()).collect()
+/// a room's name or password, which takes the low 15 bits, in its three letters
+fn written(value: u16) -> String {
+    (0..HALF).rev().map(|place| LETTERS[(value >> (5 * place)) as usize & 31] as char).collect()
 }
 
-fn word_index(word: &str) -> Option<u8> {
-    WORDS.iter().position(|known| known.eq_ignore_ascii_case(word)).map(|index| index as u8)
+/// each letter's place among LETTERS, dashes and spaces left out, none if one isn't a code's letter
+fn letters(text: &str) -> Option<Vec<u16>> {
+    text.chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| LETTERS.iter().position(|known| *known as char == c.to_ascii_uppercase()).map(|index| index as u16))
+        .collect()
+}
+
+fn value(letters: &[u16]) -> u16 {
+    letters.iter().fold(0, |value, letter| value << 5 | letter)
 }
 
 #[cfg(test)]
@@ -105,22 +84,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_words_are_all_different() {
-        let mut words = WORDS.to_vec();
-        words.sort_unstable();
-        words.dedup();
-        assert_eq!(words.len(), 256);
+    fn a_code_reads_back_as_written_or_typed() {
+        let code = Code { room: RoomName::nth(5 * 1024 + 7), password: (31u16 * 1024 + 2).to_le_bytes() };
+        assert_eq!(code.to_string(), "729Z24");
+        assert_eq!(Code::parse("729z24"), Some(code));
+        assert_eq!(Code::parse(" 729-Z24 "), Some(code));
+        assert_eq!(Code::parse("7 2 9 z 2 4"), Some(code));
+        assert_eq!(RoomName::parse(&code.room.text()), Some(code.room));
+        assert_eq!(Code::parse("729Z2"), None);
+        assert_eq!(Code::parse("729Z245"), None);
+        assert_eq!(Code::parse("729Z2O"), None, "no O");
+        assert_eq!(Code::parse("hello"), None);
     }
 
     #[test]
-    fn a_code_reads_back_as_written_or_typed() {
-        let code = Code { room: RoomName::nth(5 * 100 + 7), password: [200, 3] };
-        assert_eq!(code.to_string(), "ARROW-RUBY-APPLE-07");
-        assert_eq!(Code::parse("arrow ruby apple 7"), Some(code));
-        assert_eq!(Code::parse(" Arrow-Ruby-Apple-07 "), Some(code));
-        assert_eq!(RoomName::parse(&code.room.text()), Some(code.room));
-        assert_eq!(Code::parse("arrow-ruby-apple-100"), None);
-        assert_eq!(Code::parse("arrow-ruby-nothing-07"), None);
-        assert_eq!(Code::parse("arrow-ruby-07"), None);
+    fn every_code_has_six_letters() {
+        assert_eq!(Code { room: RoomName::nth(NAMES - 1), password: [0xFF, 0x7F] }.to_string(), "ZZZZZZ");
+        assert_eq!(Code { room: RoomName::nth(0), password: [0, 0] }.to_string(), "222222");
+        assert_eq!(NAMES, 32768);
     }
 }

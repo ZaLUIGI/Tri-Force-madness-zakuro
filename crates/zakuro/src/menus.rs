@@ -738,7 +738,7 @@ impl Menus {
                     ui.label(RichText::new("Join a room").strong());
                     ui.horizontal(|ui| {
                         ui.label("Code");
-                        ui.add(egui::TextEdit::singleline(&mut self.room_code).hint_text("GREEN-OWL-TIDE-42"));
+                        ui.add(egui::TextEdit::singleline(&mut self.room_code).hint_text("K7MQ2X"));
                     });
                     if ui.add_enabled(!self.room_code.trim().is_empty(), egui::Button::new("Join")).clicked() {
                         actions.push(Action::JoinRoom);

@@ -28,7 +28,7 @@ pub const BROADCAST: Mac = [0xFF; 6];
 /// the port a room server listens on unless told otherwise
 pub const DEFAULT_PORT: u16 = 24873;
 /// servers and members on another version don't meet
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 /// biggest message, a beacon or packet w/ room to spare
 const LARGEST: usize = 64 * 1024;
 /// how long joining waits for the room server to answer
@@ -228,7 +228,7 @@ struct Shared {
     /// the room's name on the server, which the code's password is bound to
     name: String,
     opener: Mac,
-    /// the code's password words, never sent
+    /// the code's password, never sent
     secret: Vec<u8>,
     /// what the room's packets are sealed w/, none till the opener gives it
     key: Mutex<Option<RoomKey>>,
