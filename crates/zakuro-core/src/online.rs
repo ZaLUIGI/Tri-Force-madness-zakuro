@@ -46,6 +46,13 @@ impl GameRooms {
         GameRooms { nickname: nickname.to_owned(), build: build.to_owned(), room: None, list: None, listed_at: None, list_every: LIST_EVERY, last_list: Vec::new(), ours: false, down_since: None, address: None, looking_up: None }
     }
 
+    /// the name the next room is opened or entered as
+    pub fn set_nickname(&mut self, nickname: &str) {
+        if self.nickname != nickname {
+            self.nickname = nickname.to_owned();
+        }
+    }
+
     /// once a frame, w/ the room server set, if any, and whether the program's in a room now
     pub fn frame(&mut self, system: &mut System, server: Option<&str>, in_room: bool) -> Option<RoomChange> {
         system.services.uds.online = server.is_some();

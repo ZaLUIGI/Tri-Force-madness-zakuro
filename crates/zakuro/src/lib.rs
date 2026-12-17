@@ -110,6 +110,11 @@ pub trait GameOverlay {
         None
     }
 
+    /// the name the player goes by in this game, their name in rooms over the settings' nickname
+    fn nickname(&self) -> Option<String> {
+        None
+    }
+
     /// the room server players of this program meet on unless they set another, `host:port`
     fn room_server(&self) -> Option<String> {
         None
@@ -405,6 +410,15 @@ fn default_data_dir() -> Option<PathBuf> {
         var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
     };
     dir.map(|dir| dir.join("zakuro"))
+}
+
+/// the first name given of --nick, the game program's and the settings', kept to the console's 10 characters
+fn chosen_nickname(nick: Option<&str>, program: Option<&str>, setting: &str) -> String {
+    let given = [nick, program, Some(setting)].into_iter().flatten().map(str::trim).find(|name| !name.is_empty());
+    match given {
+        Some(name) => name.chars().take(10).collect(),
+        None => "Player".into(),
+    }
 }
 
 /// how long ago a state was saved, like a person would say it
@@ -1810,10 +1824,8 @@ impl App {
 
     /// the name the player goes by, the console's too
     fn nickname(&self) -> String {
-        match self.options.nick.as_deref().unwrap_or(&self.settings.nickname).trim() {
-            "" => "Player".into(),
-            name => name.chars().take(10).collect(),
-        }
+        let program = self.overlay.as_ref().and_then(|overlay| overlay.nickname());
+        chosen_nickname(self.options.nick.as_deref(), program.as_deref(), &self.settings.nickname)
     }
 
     /// the settings' console id, or one hashed from --nick so instances on one PC differ the way the boot example's do
@@ -1871,11 +1883,14 @@ impl App {
             return;
         }
         let server = self.room_server();
+        let nickname = self.nickname();
         if self.game_rooms.is_none() {
-            self.game_rooms = Some(zakuro_core::online::GameRooms::new(&self.nickname(), &self.build()));
+            self.game_rooms = Some(zakuro_core::online::GameRooms::new(&nickname, &self.build()));
         }
         let in_room = self.room.is_some();
         let (Some(game), Some(rooms)) = (&mut self.game, &mut self.game_rooms) else { return };
+        // the game program's name can change while it runs, a room opened or entered later takes the new one
+        rooms.set_nickname(&nickname);
         match rooms.frame(&mut game.system, server.as_deref(), in_room) {
             Some(zakuro_core::online::RoomChange::Joined(room)) => self.in_room(room),
             Some(zakuro_core::online::RoomChange::Leave) => self.leave_room(),
@@ -2262,6 +2277,15 @@ const _: RendererKind = RendererKind::Software;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_nickname_is_the_command_lines_then_the_games_then_the_settings() {
+        assert_eq!(chosen_nickname(Some("Green"), Some("Linkle"), "player 2"), "Green");
+        assert_eq!(chosen_nickname(None, Some("Linkle"), "player 2"), "Linkle");
+        assert_eq!(chosen_nickname(None, None, " player 2 "), "player 2");
+        assert_eq!(chosen_nickname(None, Some(" "), ""), "Player");
+        assert_eq!(chosen_nickname(None, Some("Ñandú Gómez Ortega"), ""), "Ñandú Góme");
+    }
 
     /// a frame only goes unshown while the game runs behind w/ a presenter that waits for the display, a few in a row at most
     #[test]
