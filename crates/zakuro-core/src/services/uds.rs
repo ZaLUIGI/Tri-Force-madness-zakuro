@@ -281,6 +281,16 @@ pub struct UdsState {
     /// a scan asked for the room list now
     #[serde(skip)]
     list_now: bool,
+    /// the next room opened for the title is kept to friends w/ its code
+    #[serde(skip)]
+    keep_room: bool,
+    /// the title joins the room w/ this code: the program enters it, and scans show only what that room brings
+    #[serde(skip)]
+    code: Option<String>,
+    #[serde(skip)]
+    by_code: bool,
+    #[serde(skip)]
+    entering: bool,
     /// what the room list last got told of the network hosted, and when it may be told again
     #[serde(skip)]
     shown: Vec<u8>,
@@ -289,6 +299,17 @@ pub struct UdsState {
 }
 
 impl UdsState {
+    /// the next room opened for the title is kept to friends w/ its code, or open to all
+    pub fn keep_next_room(&mut self, kept: bool) {
+        self.keep_room = kept;
+    }
+
+    /// the player gave the code of the room to join, any case, w/ dashes or spaces
+    pub fn join_by_code(&mut self, code: &str) {
+        self.code = Some(code.trim().to_owned());
+        self.by_code = true;
+    }
+
     fn network_id(&self) -> u32 {
         self.network.get(0x18..0x1C).map_or(0, |id| u32::from_be_bytes(id.try_into().unwrap()))
     }
@@ -321,6 +342,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             leave(system);
             let uds = &mut system.services.uds;
             uds.initialized = false;
+            uds.by_code = false;
             uds.binds.clear();
             uds.beacons.clear();
             uds.status = Status { status: NOT_CONNECTED, ..Status::default() };
@@ -414,8 +436,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let now = system.cpu.cycles;
             let uds = &system.services.uds;
             let fresh = uds.listed_at.is_some_and(|at| at + nanos_to_ticks(LIST_FRESH_NANOS) >= now);
-            // in a room the beacons come thru it, and no list is asked for
-            if uds.online && system.room.is_none() && !fresh && uds.scan_waiting.is_none() {
+            // in a room the beacons come thru it, and no list is asked for; joining by a code, the scan waits for that room
+            let waits = match uds.by_code {
+                true => uds.entering || system.room.is_some() && uds.beacons.is_empty(),
+                false => uds.online && system.room.is_none() && !fresh,
+            };
+            if waits && uds.scan_waiting.is_none() {
                 reply_result(system, buffer, command, 0);
                 wait_for_list(system, pointer, size, wanted);
             } else {
@@ -733,7 +759,20 @@ fn wait_for_list(system: &mut System, pointer: u32, size: u32, wanted: Mac) {
     system.kernel.begin_wait(vec![event], false, Some(wait + nanos_to_ticks(SCAN_NANOS)), tick);
     let uds = &mut system.services.uds;
     uds.scan_waiting = Some(ScanWaiting { event, until: tick + wait, pointer, size, wanted });
-    uds.list_now = true;
+    uds.list_now = !uds.by_code;
+}
+
+/// whether the room about to open for the title is kept to friends, asked once as it opens
+pub fn take_room_kept(system: &mut System) -> bool {
+    std::mem::take(&mut system.services.uds.keep_room)
+}
+
+/// the code the program should enter a room with now, see online
+pub fn take_code(system: &mut System) -> Option<String> {
+    let uds = &mut system.services.uds;
+    let code = uds.code.take()?;
+    uds.entering = true;
+    Some(code)
 }
 
 fn finish_scan(system: &mut System) {
@@ -755,6 +794,7 @@ pub fn room_wanted(system: &mut System) -> Option<RoomWanted> {
 
 /// the program is in the room the title needed, system.room set: the hosted network goes up, or the Join goes out
 pub fn room_ready(system: &mut System) {
+    system.services.uds.entering = false;
     if let Some(hosting) = system.services.uds.hosting.take() {
         let code = host(system, hosting.network, hosting.passphrase);
         let tls = system.kernel.thread(hosting.thread).tls;
@@ -773,6 +813,10 @@ pub fn room_ready(system: &mut System) {
 
 /// the program couldn't open or enter the room, the title's call fails the way it would w/ wireless off
 pub fn room_failed(system: &mut System) {
+    // a room that won't take the code has no team for the scan
+    if std::mem::take(&mut system.services.uds.entering) {
+        finish_scan(system);
+    }
     if let Some(hosting) = system.services.uds.hosting.take() {
         system.kernel.signal_event(hosting.event);
         system.kernel.objects.release(hosting.event);
@@ -855,6 +899,10 @@ fn waited_too_long(system: &mut System) {
     if system.services.uds.hosting.as_ref().is_some_and(|hosting| hosting.until <= now) {
         log::info!("uds: no room came for the network");
         room_failed(system);
+    }
+    let uds = &system.services.uds;
+    if uds.scan_waiting.is_some() && uds.by_code && !uds.entering && (system.room.is_none() || !uds.beacons.is_empty()) {
+        finish_scan(system);
     }
     if system.services.uds.scan_waiting.as_ref().is_some_and(|waiting| waiting.until <= now) {
         log::warn!("uds: no room list came for the scan");
@@ -990,7 +1038,7 @@ fn scan(system: &mut System, pointer: u32, size: u32, wanted: Mac) {
             true
         }
     });
-    for listed in &uds.listed {
+    for listed in uds.listed.iter().filter(|_| !uds.by_code) {
         let shown = &listed.shown;
         if (wanted == BROADCAST || shown.mac == wanted) && taken.iter().all(|(mac, ..)| *mac != shown.mac) {
             taken.push((shown.mac, shown.channel, shown.frame.clone()));
@@ -1500,6 +1548,32 @@ mod tests {
             assert_eq!(system.services.uds.scan_waiting.is_some(), !in_room);
             assert_eq!(list_wanted(&mut system), !in_room);
         }
+    }
+
+    /// joining by a code, the scan waits while the room's entered, and a code no room takes finds no team, not a public one
+    #[test]
+    fn a_wrong_code_finds_no_team() {
+        let (mut system, buffer) = console(Link::pair().0);
+        system.room = None;
+        system.services.uds.online = true;
+        initialize(&mut system, &buffer, 'C');
+        let shown = Shown { mac: [2, 0x5A, 0x4B, 0, 0, 9], channel: 11, frame: listed_beacon() };
+        take_listed(&mut system, vec![("CODE".into(), postcard::to_allocvec(&shown).unwrap())]);
+        system.services.uds.join_by_code(" otter hare bud 23 ");
+        assert_eq!(take_code(&mut system).as_deref(), Some("otter hare bud 23"));
+        let mut scan = vec![0x000F_0404, 0x1000];
+        scan.extend([0u32; 13]);
+        scan[4] = 0xFFFF_FFFF;
+        scan[5] = 0xFFFF;
+        scan.extend([0xABCD, 7, 0, 0, (0x1000 << 4) | 12, 0x0800_1000]);
+        system.memory.write_bytes(0x0800_1000, &[0xEE; 12]);
+        assert_eq!(request(&mut system, &buffer, &scan), 0);
+        assert!(system.services.uds.scan_waiting.is_some());
+        room_failed(&mut system);
+        assert!(system.services.uds.scan_waiting.is_none());
+        let mut found = [0u8; 12];
+        system.memory.read_bytes(0x0800_1000, &mut found);
+        assert_eq!(u32::from_le_bytes(found[8..12].try_into().unwrap()), 0, "no team");
     }
 
     /// a listed beacon reaches a scan only as this service would make it

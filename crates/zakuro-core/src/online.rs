@@ -63,7 +63,13 @@ impl GameRooms {
         let server = self.address(named);
         let server = server.as_str();
         if let Some(wanted) = uds::room_wanted(system) {
-            self.room = (!in_room).then(|| self.connect(server, wanted));
+            let public = !uds::take_room_kept(system);
+            self.room = (!in_room).then(|| self.connect(server, wanted, public));
+        }
+        if !in_room && self.room.is_none() {
+            if let Some(code) = uds::take_code(system) {
+                self.room = Some(self.connect(server, RoomWanted::Enter(code), false));
+            }
         }
         if let Some(change) = self.connected(system) {
             return Some(change);
@@ -92,12 +98,12 @@ impl GameRooms {
         self.address.clone().unwrap_or_else(|| named.to_owned())
     }
 
-    fn connect(&self, server: &str, wanted: RoomWanted) -> Receiver<Result<Connection, String>> {
+    fn connect(&self, server: &str, wanted: RoomWanted, public: bool) -> Receiver<Result<Connection, String>> {
         let (answer, room) = channel();
         let (server, nickname, build) = (server.to_owned(), self.nickname.clone(), self.build.clone());
         std::thread::spawn(move || {
             let connection = match wanted {
-                RoomWanted::Open => Connection::open_room(&server, &nickname, &build, true),
+                RoomWanted::Open => Connection::open_room(&server, &nickname, &build, public),
                 RoomWanted::Enter(code) => Connection::enter(&server, &code, &nickname, &build),
             };
             let _ = answer.send(connection);
