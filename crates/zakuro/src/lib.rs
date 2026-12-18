@@ -47,7 +47,7 @@ pub use zakuro_core::recompiled::{Linked, GENERATION};
 pub use egui;
 pub use zakuro_core::room;
 pub use zakuro_core::online::NICKNAME_TAKEN;
-pub use zakuro_core::services::uds::own_node;
+pub use zakuro_core::services::uds::{own_node, take_heard, tell_room};
 pub use zakuro_fs::Title;
 pub use program_code::Overrides;
 pub use zakuro_gpu::recolor;

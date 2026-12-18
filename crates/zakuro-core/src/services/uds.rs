@@ -30,6 +30,8 @@ const NETWORK_SIZE: usize = 0x108;
 const NODE_SIZE: usize = 0x28;
 const MAX_NODES: usize = 16;
 const BROADCAST_NODE: u16 = 0xFFFF;
+/// the most words from other programs kept till the program takes them
+const HEARD_MOST: usize = 64;
 const HOST_NODE: u16 = 1;
 const DEFAULT_CHANNEL: u8 = 11;
 const APPLICATION_DATA: usize = 0xC8;
@@ -106,6 +108,8 @@ pub(crate) enum Wireless {
     DlpBegin { passphrase: Vec<u8> },
     /// either side leaves the session
     DlpLeave,
+    /// the program's own word to the others in the room, which no title sees
+    Program(Vec<u8>),
 }
 
 impl Wireless {
@@ -296,6 +300,9 @@ pub struct UdsState {
     shown: Vec<u8>,
     #[serde(skip)]
     next_show: u64,
+    /// what the other programs in the room said, for the program to take
+    #[serde(skip)]
+    heard: Vec<(Mac, Vec<u8>)>,
 }
 
 impl UdsState {
@@ -637,6 +644,16 @@ fn signal_status(system: &mut System) {
     if let Some(event) = system.services.uds.status_event {
         system.kernel.signal_event(event);
     }
+}
+
+/// what the programs of the others in the room said since the last time, the oldest first
+pub fn take_heard(system: &mut System) -> Vec<(Mac, Vec<u8>)> {
+    std::mem::take(&mut system.services.uds.heard)
+}
+
+/// tells the programs of everyone else in the room, beside the title's own traffic
+pub fn tell_room(system: &System, body: Vec<u8>) {
+    send(system, BROADCAST, &Wireless::Program(body));
 }
 
 fn send(system: &System, to: Mac, message: &Wireless) {
@@ -1182,6 +1199,14 @@ pub fn tick(system: &mut System) {
             Ok(message) if message.download_play() => crate::services::dlp::take(system, from, message),
             // the radio's listening in the scan that's bound to follow, so a beacon counts b4 the title starts wireless
             Ok(message @ Wireless::Beacon { .. }) => take(system, from, message),
+            Ok(Wireless::Program(body)) => {
+                let heard = &mut system.services.uds.heard;
+                // a program that never takes what it hears doesn't keep it forever
+                if heard.len() >= HEARD_MOST {
+                    heard.remove(0);
+                }
+                heard.push((from, body));
+            }
             Ok(message) if system.services.uds.initialized => take(system, from, message),
             Ok(_) => {}
             Err(error) => log::warn!("uds: {} sent something unreadable, {error}", mac_text(&from)),
