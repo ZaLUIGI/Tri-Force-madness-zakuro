@@ -15,6 +15,7 @@ mod program_code;
 mod pro_controller;
 mod recompile;
 mod report;
+mod seat;
 mod settings;
 mod zig;
 
@@ -302,6 +303,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
             library.overrides = program_overrides;
             library
         },
+        kept_seat: seat::KeptSeat::new(data_dir.as_deref()),
         data_dir,
         game: None,
         menus: {
@@ -675,6 +677,7 @@ struct App {
     room_list: Option<std::sync::mpsc::Receiver<Result<Vec<zakuro_core::room::Listed>, String>>>,
     /// rooms the game's own wireless menus open and enter
     game_rooms: Option<zakuro_core::online::GameRooms>,
+    kept_seat: seat::KeptSeat,
     /// Download Play as a guest, while in a room w/ no game running
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// the player's own copy of the child joined for, played instead of one sent
@@ -1659,6 +1662,8 @@ impl App {
             self.room_list = None;
         }
         self.rooms_for_game();
+        let server = self.room_server();
+        self.kept_seat.keep(self.room.as_ref(), server.as_deref(), &self.build());
         if let Some(notice) = self.room.as_ref().and_then(|room| room.notices().pop()) {
             self.menus.toast = Some((notice, Instant::now()));
         }

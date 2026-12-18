@@ -177,6 +177,26 @@ fn hello(address: &str, ask: Ask, rejoin: Option<Rejoin>) -> (TcpStream, FromRoo
 }
 
 #[test]
+fn a_seat_left_by_a_program_that_stopped_is_given_up_with_its_key() {
+    let (_server, address) = server(Limits::default());
+    let host = Connection::open_room(&address, "host", "a", false).unwrap();
+    let room = host.code()[..3].to_owned();
+    let (stream, welcome) = hello(&address, Ask::Enter(room.clone()), None);
+    let FromRoom::Welcome { mac, key, .. } = welcome else { panic!("no seat") };
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(200));
+    let kept_out = Connection::enter(&address, host.code(), "stranger", "a").err().unwrap_or_default();
+    assert!(kept_out.contains("nickname"), "{kept_out}");
+    let guessed = Seat { room: room.clone(), mac, key: key.wrapping_add(1) };
+    assert!(give_up_seat(&address, &guessed, "a").is_err(), "a wrong key gives nothing up");
+    let seat = Seat { room, mac, key };
+    assert_eq!(Seat::parse(&seat.text()), Some(seat.clone()));
+    give_up_seat(&address, &seat, "a").unwrap();
+    let back = Connection::enter(&address, host.code(), "stranger", "a").unwrap();
+    assert_ne!(back.mac(), mac, "a new seat, its packets numbered afresh");
+}
+
+#[test]
 fn made_up_rejoins_cost_tries_and_tell_nothing() {
     let (_server, address) = server(Limits { tries_per_minute: 3, ..Limits::default() });
     let host = Connection::open_room(&address, "host", "a", false).unwrap();

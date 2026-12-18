@@ -40,7 +40,7 @@ const PING_EVERY: Duration = Duration::from_secs(1);
 /// a member's ping changing by less than this isn't worth telling everyone
 const PING_STEADY: u16 = 3;
 /// how long a member who lost the room keeps trying to get back, and the room keeps their seat for them
-const GRACE: Duration = Duration::from_secs(30);
+pub const GRACE: Duration = Duration::from_secs(30);
 /// the most packets each side keeps to send again after losing the room, many seconds of a game's traffic
 const KEPT_MOST: usize = 4096;
 
@@ -230,6 +230,8 @@ struct Shared {
     opener: Mac,
     /// the code's password, never sent
     secret: Vec<u8>,
+    /// what gets back to this program's seat, see Seat
+    seat_key: u64,
     /// what the room's packets are sealed w/, none till the opener gives it
     key: Mutex<Option<RoomKey>>,
     meetings: Mutex<HashMap<Mac, Meet>>,
@@ -260,6 +262,7 @@ impl Shared {
             name: String::new(),
             opener: mac,
             secret: Vec::new(),
+            seat_key: 0,
             key: Mutex::new(None),
             meetings: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
@@ -282,6 +285,47 @@ impl Shared {
     fn key(&self) -> Option<RoomKey> {
         self.key.lock().ok()?.clone()
     }
+}
+
+/// a seat in a room, as the server knows the member in it: the room's name, the member's MAC and the seat's key
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seat {
+    pub room: String,
+    pub mac: Mac,
+    pub key: u64,
+}
+
+impl Seat {
+    /// the room's name, the MAC and the key, split by spaces
+    pub fn text(&self) -> String {
+        let mac: String = self.mac.iter().map(|byte| format!("{byte:02X}")).collect();
+        format!("{} {mac} {:016X}", self.room, self.key)
+    }
+
+    pub fn parse(text: &str) -> Option<Seat> {
+        let [room, mac, key] = text.split_whitespace().collect::<Vec<_>>()[..] else { return None };
+        let bytes: Vec<u8> = (0..mac.len()).step_by(2).map(|at| u8::from_str_radix(mac.get(at..at + 2)?, 16).ok()).collect::<Option<_>>()?;
+        Some(Seat { room: room.to_owned(), mac: bytes.try_into().ok()?, key: u64::from_str_radix(key, 16).ok()? })
+    }
+}
+
+/// gives up the seat a program that stopped w/o leaving still has, so its player, coming back, isn't kept out by their own
+/// nickname, and the others' consoles let go of the old one; the seat is taken back w/o anything the room kept for it,
+/// then left
+pub fn give_up_seat(server: &str, seat: &Seat, build: &str) -> Result<(), String> {
+    let target = server_address(server)?;
+    let rejoin = Rejoin { mac: seat.mac, key: seat.key, received: u64::MAX };
+    let hello = ToRoom::Hello { version: VERSION, nickname: String::new(), build: build.to_owned(), ask: Ask::Enter(seat.room.clone()), rejoin: Some(rejoin) };
+    let mut welcomed = greet(&target, &hello).map_err(|error| match error {
+        NoWelcome::Unreachable(reason) | NoWelcome::TurnedAway(reason) => reason,
+    })?;
+    if welcomed.mac != seat.mac {
+        return Err("the room server gave another seat".to_owned());
+    }
+    write(&mut welcomed.stream, &ToRoom::Leave).map_err(|error| error.to_string())?;
+    let _ = welcomed.stream.shutdown(std::net::Shutdown::Write);
+    log::info!("gave up the seat left in the room {}", seat.room);
+    Ok(())
 }
 
 /// why greeting a room server didn't get this program in
@@ -416,6 +460,7 @@ impl Connection {
         let mut shared = Shared::new(mac, Some(stream.try_clone().map_err(|error| error.to_string())?));
         (shared.code, shared.name, shared.opener, shared.secret) = (code.to_string(), room.clone(), opener, code.secret());
         shared.key = Mutex::new(key);
+        shared.seat_key = seat_key;
         let shared = Arc::new(shared);
 
         // this side's sends go thru their own thread, the console never waits on the network
@@ -512,6 +557,11 @@ impl Connection {
 
     pub fn mac(&self) -> Mac {
         self.shared.mac
+    }
+
+    /// what proves this program's seat to the server, to give it up if the program stops w/o leaving
+    pub fn seat(&self) -> Seat {
+        Seat { room: self.shared.name.clone(), mac: self.shared.mac, key: self.shared.seat_key }
     }
 
     /// this program opened the room, it lets others in and can send them away

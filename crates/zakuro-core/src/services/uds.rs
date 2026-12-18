@@ -985,6 +985,26 @@ fn drop_peer(system: &mut System, mac: Mac) {
     signal_status(system);
 }
 
+/// a console whose member left the room, or was let go after losing it, said no goodbye, so the host lets go of its node
+/// and the team has room again; one only away from the room keeps its node, it may still come back
+fn let_go_of_the_gone(system: &mut System, members: &[crate::room::Member]) {
+    if members.is_empty() {
+        return;
+    }
+    let gone: Vec<Mac> = system
+        .services
+        .uds
+        .peers
+        .iter()
+        .filter(|peer| peer.node_id != HOST_NODE && members.iter().all(|member| member.mac != peer.mac))
+        .map(|peer| peer.mac)
+        .collect();
+    for mac in gone {
+        log::info!("uds: {} left the room, its node goes", mac_text(&mac));
+        drop_peer(system, mac);
+    }
+}
+
 /// tells the clients who is in the network the console hosts
 fn tell_peers(system: &mut System) {
     let peers = system.services.uds.peers.clone();
@@ -1174,6 +1194,9 @@ pub fn tick(system: &mut System) {
         log::info!("uds: the room is gone, and the network with it");
         end(system, NOT_CONNECTED, LOST);
         return;
+    }
+    if system.services.uds.status.status == HOST {
+        let_go_of_the_gone(system, &room.members());
     }
     let now = system.cpu.cycles;
     let uds = &mut system.services.uds;
