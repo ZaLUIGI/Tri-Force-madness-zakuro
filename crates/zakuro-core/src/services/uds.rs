@@ -893,6 +893,12 @@ pub fn network_up(system: &System) -> bool {
     uds.hosting.is_some() || uds.joining.is_some() || matches!(uds.status.status, HOST | CONNECTING | CLIENT | SPECTATOR)
 }
 
+/// this console's node in the title's network while it's in one, its host being 1; a title numbers its players by it
+pub fn own_node(system: &System) -> Option<u16> {
+    let uds = &system.services.uds;
+    (uds.connected() && uds.status.node_id != 0).then_some(uds.status.node_id)
+}
+
 /// gives up on a room or a host that took too long
 fn waited_too_long(system: &mut System) {
     let now = system.cpu.cycles;
