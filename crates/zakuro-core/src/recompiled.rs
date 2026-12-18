@@ -40,6 +40,8 @@ pub struct Library {
     /// code found for addrs lately, each in a slot its addr picks
     /// a jump thru a reg looks its target up, otherwise that's a search thru every func
     found: Box<[Found]>,
+    /// the mark of the program's C the lib was built with, see mark
+    noted: Option<String>,
 }
 
 /// a Library::found slot, an addr and the code found for it
@@ -428,9 +430,10 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 }
 
 impl Library {
-    /// a lib 3dsrecomp built
+    /// a lib 3dsrecomp built, w/ the program's C it was built with if the program noted it (zakuro's program_code.rs)
     pub fn open(path: &Path) -> Result<Library, String> {
-        recomp_abi::Library::open(path).map(Library::new)
+        let noted = std::fs::read_to_string(path.with_extension("program")).ok().map(|mark| mark.trim().to_owned());
+        recomp_abi::Library::open(path).map(|code| Library { noted, ..Library::new(code) })
     }
 
     /// the code linked into the program
@@ -451,6 +454,7 @@ impl Library {
             wait_at: Cell::new(recomp_abi::NO_TICKS),
             release_at: Cell::new(recomp_abi::NO_TICKS),
             found: Library::nothing_found(),
+            noted: None,
         }
     }
 
@@ -477,6 +481,15 @@ impl Library {
     /// svcs the code ran in place and went on after
     pub fn in_place(&self) -> u64 {
         self.in_place.get()
+    }
+
+    /// the codegen version and the program's C the code was built with, libs w/ the same mark run a game alike
+    /// not the funcs it has, those grow w/ the hints each PC learns and the interpreter runs the rest the same
+    pub fn mark(&self) -> String {
+        match &self.noted {
+            Some(noted) => format!("gen {}, program {noted}", self.code.generation()),
+            None => format!("gen {}", self.code.generation()),
+        }
     }
 
     /// how many funcs and modules have code
