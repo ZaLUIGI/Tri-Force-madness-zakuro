@@ -56,8 +56,9 @@ const FLOAT_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 
 /// where a batch keeps its vertices, uniforms and uploads
 const RING_SIZE: u64 = 64 << 20;
-/// batches the GPU may be running while the next one's recorded, so emulation goes on meanwhile
-const IN_FLIGHT: usize = 3;
+/// batches the GPU may be running while the next one's recorded, so emulation goes on meanwhile,
+/// enough to ride out the burst of GPU work when a scene changes
+const IN_FLIGHT: usize = 4;
 /// a batch past this much runs b4 the next draw, so a draw always finds room
 const RING_FLUSH: u64 = RING_SIZE / 2;
 /// where vertex arrays that stay the same go once and stay, instead of into each batch's ring again, see Hardware::kept
