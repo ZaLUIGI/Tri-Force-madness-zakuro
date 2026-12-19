@@ -197,7 +197,8 @@ pub enum LogicOp {
 }
 
 impl LogicOp {
-    const ALL: [LogicOp; 16] = [
+    /// in the order of the register's values
+    pub(crate) const ALL: [LogicOp; 16] = [
         LogicOp::Clear,
         LogicOp::And,
         LogicOp::AndReverse,

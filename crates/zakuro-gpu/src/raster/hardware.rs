@@ -36,6 +36,7 @@ use crate::GpuMemory;
 use hasher::{QuickMap, QuickSet};
 
 mod hasher;
+mod kept;
 
 const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/shade.vert.spv");
 const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/raster.vert.spv");
@@ -1520,6 +1521,8 @@ pub struct Hardware {
     last_translation: Option<(ProgramKey, Translation)>,
     /// the modules made, by their source, programs differing only in words they never run share them, and so their pipelines
     modules: HashMap<String, vk::ShaderModule>,
+    /// the translations kept on disk from earlier runs, and the ones made since
+    kept: kept::KeptPrograms,
     /// do draws wait for their translations and pipelines instead of drawing the same thru others meanwhile
     waits: bool,
     /// do draws always go thru the generic fragment shader, to compare the two
@@ -1788,6 +1791,7 @@ impl Hardware {
                 translated: QuickMap::default(),
                 last_translation: None,
                 modules: HashMap::new(),
+                kept: kept::KeptPrograms::read(kept_pipelines.as_deref().map(|path| path.with_extension("programs"))),
                 // to draw thru the pipeline made for each draw from the first on, like the tests do
                 waits: cfg!(test) || std::env::var_os("ZAKURO_WAIT_FOR_SHADERS").is_some(),
                 generic: std::env::var_os("ZAKURO_GENERIC_SHADERS").is_some(),
@@ -1898,6 +1902,9 @@ impl Hardware {
                     let module = hardware.vertex_module(key.vertex);
                     hardware.compiler.send_generic(Job::Compile(key, module));
                 }
+            }
+            if !hardware.waits {
+                hardware.prewarm();
             }
             Ok(hardware)
         }
@@ -3065,7 +3072,51 @@ impl Hardware {
             started.elapsed().as_secs_f64() * 1000.0
         );
         self.pipelines.insert(key, pipeline);
+        self.keep_pipeline(key);
         Some(pipeline)
+    }
+
+    /// keeps a pipeline made for a draw's own key for the next run, w/ the program translated for it
+    fn keep_pipeline(&mut self, key: PipelineKey) {
+        if key.fragment[FRAGMENT_CONSTANTS - 1] != 0 {
+            return;
+        }
+        let program = match key.vertex {
+            VertexStage::Translated(module) => {
+                let Some((&program, _)) = self.translated.iter().find(|(_, &made)| made == Translation::Done(module)) else { return };
+                Some(program)
+            }
+            _ => None,
+        };
+        self.kept.drew(key, program);
+    }
+
+    /// asks the compiler for the pipelines drawn w/ in earlier runs, while the title starts, so a scene seen b4 finds
+    /// them made; their programs' kept translations become modules right away
+    fn prewarm(&mut self) {
+        // a pipeline asked for and never made would leave its draws on the generic shader for good
+        if self.compiler.threads.is_empty() {
+            return;
+        }
+        for (key, program) in self.kept.pipelines() {
+            let vertex = match program {
+                Some(program) => {
+                    if !self.translated.contains_key(&program) {
+                        let Some((source, words)) = self.kept.get(&program) else { continue };
+                        self.take(Made::Translated(program, Ok((words, source))));
+                    }
+                    match self.translated[&program] {
+                        Translation::Done(module) => VertexStage::Translated(module),
+                        _ => continue,
+                    }
+                }
+                None => key.vertex,
+            };
+            let key = PipelineKey { vertex, ..key };
+            if self.compiler.asked.insert(key) {
+                self.compiler.send_generic(Job::Compile(key, self.vertex_module(vertex)));
+            }
+        }
     }
 
     /// the pipeline a draw goes thru
@@ -3388,6 +3439,10 @@ impl Hardware {
         if let Some(&translation) = self.translated.get(&key) {
             return translation;
         }
+        if let Some((source, words)) = self.kept.get(&key) {
+            self.take(Made::Translated(key, Ok((words, source))));
+            return self.translated[&key];
+        }
         match unit.prepared() {
             Some(program) => {
                 self.translated.insert(key, Translation::Pending);
@@ -3428,6 +3483,10 @@ impl Hardware {
             self.compiler.outstanding -= 1;
             self.take(made);
         }
+        // once a scene's translations are all in
+        if self.compiler.outstanding == 0 {
+            self.kept.save();
+        }
     }
 
     fn take(&mut self, made: Made) {
@@ -3435,6 +3494,7 @@ impl Hardware {
         self.last_translation = None;
         match made {
             Made::Translated(key, Ok((words, source))) => {
+                self.kept.keep(key, &source, &words);
                 let module = match self.modules.get(&source) {
                     Some(&module) => module,
                     None => {
@@ -3459,14 +3519,17 @@ impl Hardware {
             Made::Translated(key, Err(_)) => {
                 self.translated.insert(key, Translation::Failed);
             }
-            Made::Compiled(key, Ok(pipeline)) => match self.pipelines.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert(pipeline);
+            Made::Compiled(key, Ok(pipeline)) => {
+                match self.pipelines.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(pipeline);
+                    }
+                    // a draw made it meanwhile
+                    // safe bc nothing recorded uses the one just made
+                    Entry::Occupied(_) => unsafe { self.device.destroy_pipeline(pipeline, None) },
                 }
-                // a draw made it meanwhile
-                // safe bc nothing recorded uses the one just made
-                Entry::Occupied(_) => unsafe { self.device.destroy_pipeline(pipeline, None) },
-            },
+                self.keep_pipeline(key);
+            }
             Made::Compiled(key, Err(error)) => match key.vertex {
                 // a translated program the driver turns down goes back to the interpreter
                 VertexStage::Translated(failed) => {
@@ -5691,6 +5754,9 @@ impl Drop for Hardware {
             let _ = self.device.device_wait_idle();
             if let Some(path) = &self.kept_pipelines {
                 save_pipeline_cache(&self.device, self.pipeline_cache, path);
+            }
+            if let Some(writing) = self.kept.save() {
+                let _ = writing.join();
             }
             self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             for texture in self.textures.values() {
