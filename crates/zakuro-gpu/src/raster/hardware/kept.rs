@@ -2,7 +2,7 @@
 //! so a scene seen before draws thru its translations and pipelines from its first frame instead of interpreting
 //! its programs on the GPU while they're translated again, then taking all its pipelines from the cache at once
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -35,10 +35,13 @@ type Kept = (String, Vec<u32>);
 /// a pipeline drawn with: its key, a translated program's module left null, and that program
 type Drawn = (PipelineKey, Option<ProgramKey>);
 
+/// an entry as the file has it, its checksum included, made once when it's first kept
+type Entry = Arc<[u8]>;
+
 pub(super) struct KeptPrograms {
     path: Option<PathBuf>,
-    programs: HashMap<ProgramKey, Kept>,
-    pipelines: HashSet<Drawn>,
+    programs: HashMap<ProgramKey, Entry>,
+    pipelines: HashMap<Drawn, Entry>,
     /// something new was kept since the file was last written
     changed: bool,
     /// held while a thread writes the file, so two never write it at once
@@ -57,20 +60,22 @@ impl KeptPrograms {
         KeptPrograms { path, programs, pipelines, changed: false, writing: Arc::new(Mutex::new(())) }
     }
 
+    /// a kept translation, read out of its entry, which checked out when the file was read
     pub(super) fn get(&self, key: &ProgramKey) -> Option<Kept> {
-        self.programs.get(key).cloned()
+        let entry = self.programs.get(key)?;
+        Reader { bytes: entry, at: 0 }.translation().map(|(_, kept)| kept)
     }
 
     pub(super) fn keep(&mut self, key: ProgramKey, source: &str, words: &[u32]) {
         if self.path.is_some() && !self.programs.contains_key(&key) {
-            self.programs.insert(key, (source.to_owned(), words.to_vec()));
+            self.programs.insert(key, entry(|writer| writer.translation(&key, source, words)));
             self.changed = true;
         }
     }
 
     /// the pipelines drawn with in earlier runs
     pub(super) fn pipelines(&self) -> Vec<Drawn> {
-        self.pipelines.iter().copied().collect()
+        self.pipelines.keys().copied().collect()
     }
 
     /// a pipeline made for a draw, w/ the program translated for it when it has one
@@ -79,7 +84,9 @@ impl KeptPrograms {
             VertexStage::Translated(_) => VertexStage::Translated(vk::ShaderModule::null()),
             other => other,
         };
-        if self.path.is_some() && self.pipelines.insert((PipelineKey { vertex, ..key }, program)) {
+        let drawn = (PipelineKey { vertex, ..key }, program);
+        if self.path.is_some() && !self.pipelines.contains_key(&drawn) {
+            self.pipelines.insert(drawn, entry(|writer| writer.pipeline(&drawn)));
             self.changed = true;
         }
     }
@@ -88,11 +95,12 @@ impl KeptPrograms {
     /// halfway leaves the last one whole
     pub(super) fn save(&mut self) -> Option<JoinHandle<()>> {
         let path = self.path.clone().filter(|_| std::mem::take(&mut self.changed))?;
-        let bytes = encode(&self.programs, &self.pipelines, stamp());
+        let programs: Vec<Entry> = self.programs.values().cloned().collect();
+        let pipelines: Vec<Entry> = self.pipelines.values().cloned().collect();
         let writing = self.writing.clone();
         Some(std::thread::spawn(move || {
             let _held = writing.lock().unwrap_or_else(PoisonError::into_inner);
-            write(&path, &bytes);
+            write(&path, &file(stamp(), &programs, &pipelines));
         }))
     }
 }
@@ -110,50 +118,28 @@ fn write(path: &Path, bytes: &[u8]) {
     }
 }
 
-/// the magic and stamp, then how many translations and each one, then how many pipelines and each one,
-/// every entry followed by its checksum
-fn encode(programs: &HashMap<ProgramKey, Kept>, pipelines: &HashSet<Drawn>, stamp: u64) -> Vec<u8> {
+/// an entry and its checksum
+fn entry(write: impl FnOnce(&mut Writer)) -> Entry {
+    let mut writer = Writer(Vec::new());
+    write(&mut writer);
+    let checksum = fingerprint(&writer.0);
+    writer.0.extend(checksum.to_le_bytes());
+    writer.0.into()
+}
+
+/// the magic and stamp, then how many translations and each one, then how many pipelines and each one
+fn file(stamp: u64, programs: &[Entry], pipelines: &[Entry]) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend(stamp.to_le_bytes());
-    let entry = |out: &mut Vec<u8>, write: &dyn Fn(&mut Writer)| {
-        let mut writer = Writer(Vec::new());
-        write(&mut writer);
-        out.extend(&writer.0);
-        out.extend(fingerprint(&writer.0).to_le_bytes());
-    };
-    out.extend((programs.len() as u32).to_le_bytes());
-    for (key, (source, words)) in programs {
-        entry(&mut out, &|writer| {
-            writer.program(key);
-            writer.u32(source.len() as u32);
-            writer.0.extend(source.as_bytes());
-            writer.u32(words.len() as u32);
-            words.iter().for_each(|&word| writer.u32(word));
-        });
-    }
-    out.extend((pipelines.len() as u32).to_le_bytes());
-    for (key, program) in pipelines {
-        entry(&mut out, &|writer| {
-            writer.option(key.blend);
-            writer.option(key.logic_op.and_then(|op| LogicOp::ALL.iter().position(|&each| each == op)).map(|index| index as u32));
-            writer.u32(key.mask);
-            writer.u32(key.depth as u32);
-            writer.u32(match key.vertex {
-                VertexStage::Placed => 0,
-                VertexStage::Interpreted => 1,
-                VertexStage::Translated(_) => 2,
-            });
-            if let Some(program) = program {
-                writer.program(program);
-            }
-            key.fragment.iter().for_each(|&constant| writer.u32(constant));
-        });
+    for entries in [programs, pipelines] {
+        out.extend((entries.len() as u32).to_le_bytes());
+        entries.iter().for_each(|entry| out.extend(entry.iter()));
     }
     out
 }
 
-fn decode(bytes: &[u8], stamp: u64) -> (HashMap<ProgramKey, Kept>, HashSet<Drawn>) {
-    let (mut programs, mut pipelines) = (HashMap::new(), HashSet::new());
+fn decode(bytes: &[u8], stamp: u64) -> (HashMap<ProgramKey, Entry>, HashMap<Drawn, Entry>) {
+    let (mut programs, mut pipelines) = (HashMap::new(), HashMap::new());
     let mut reader = Reader { bytes, at: 0 };
     if reader.take(4) != Some(MAGIC.as_slice()) || reader.u64() != Some(stamp) {
         return (programs, pipelines);
@@ -162,8 +148,8 @@ fn decode(bytes: &[u8], stamp: u64) -> (HashMap<ProgramKey, Kept>, HashSet<Drawn
     for _ in 0..count {
         // bad SPIR-V must never reach the driver
         match reader.checked(Reader::translation) {
-            Some(Some((key, kept))) if kept.1.first() == Some(&SPIRV_MAGIC) => {
-                programs.insert(key, kept);
+            Some((Some((key, (_, words))), entry)) if words.first() == Some(&SPIRV_MAGIC) => {
+                programs.insert(key, entry);
             }
             Some(_) => {}
             None => return (programs, pipelines),
@@ -172,10 +158,10 @@ fn decode(bytes: &[u8], stamp: u64) -> (HashMap<ProgramKey, Kept>, HashSet<Drawn
     let Some(count) = reader.u32() else { return (programs, pipelines) };
     for _ in 0..count {
         match reader.checked(Reader::pipeline) {
-            Some(Some(drawn)) => {
-                pipelines.insert(drawn);
+            Some((Some(drawn), entry)) => {
+                pipelines.insert(drawn, entry);
             }
-            Some(None) => {}
+            Some(_) => {}
             None => break,
         }
     }
@@ -198,6 +184,30 @@ impl Writer {
         self.0.extend(program.to_le_bytes());
         self.u32(*entry_point);
         semantics.iter().for_each(|&semantic| self.u32(semantic));
+    }
+
+    fn translation(&mut self, key: &ProgramKey, source: &str, words: &[u32]) {
+        self.program(key);
+        self.u32(source.len() as u32);
+        self.0.extend(source.as_bytes());
+        self.u32(words.len() as u32);
+        words.iter().for_each(|&word| self.u32(word));
+    }
+
+    fn pipeline(&mut self, (key, program): &Drawn) {
+        self.option(key.blend);
+        self.option(key.logic_op.and_then(|op| LogicOp::ALL.iter().position(|&each| each == op)).map(|index| index as u32));
+        self.u32(key.mask);
+        self.u32(key.depth as u32);
+        self.u32(match key.vertex {
+            VertexStage::Placed => 0,
+            VertexStage::Interpreted => 1,
+            VertexStage::Translated(_) => 2,
+        });
+        if let Some(program) = program {
+            self.program(program);
+        }
+        key.fragment.iter().for_each(|&constant| self.u32(constant));
     }
 }
 
@@ -227,13 +237,14 @@ impl<'a> Reader<'a> {
         Some((some != 0).then_some(value))
     }
 
-    /// an entry and its checksum: none when the file ends first, Some(None) when the entry doesn't check out
-    fn checked<T>(&mut self, read: fn(&mut Reader<'a>) -> Option<T>) -> Option<Option<T>> {
+    /// an entry, w/ its bytes and checksum: none when the file ends first, the entry none when it doesn't check out
+    fn checked<T>(&mut self, read: fn(&mut Reader<'a>) -> Option<T>) -> Option<(Option<T>, Entry)> {
         let start = self.at;
         let read = read(self);
-        let entry = &self.bytes[start..self.at];
+        let end = self.at;
         let checksum = self.u64()?;
-        Some(read.filter(|_| checksum == fingerprint(entry)))
+        let entry = &self.bytes[start..self.at];
+        Some((read.filter(|_| checksum == fingerprint(&self.bytes[start..end])), entry.into()))
     }
 
     fn program(&mut self) -> Option<ProgramKey> {
@@ -281,33 +292,41 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
-    fn programs() -> HashMap<ProgramKey, Kept> {
-        let mut programs = HashMap::new();
-        programs.insert((7, 3, [1; SEMANTICS]), ("void main() {}".to_owned(), vec![SPIRV_MAGIC, 1, 2]));
-        programs.insert((9, 0, [2; SEMANTICS]), ("// another".to_owned(), vec![SPIRV_MAGIC, 5]));
-        programs
+    fn kept() -> KeptPrograms {
+        let mut kept = KeptPrograms { path: Some(PathBuf::new()), programs: HashMap::new(), pipelines: HashMap::new(), changed: false, writing: Arc::default() };
+        kept.keep((7, 3, [1; SEMANTICS]), "void main() {}", &[SPIRV_MAGIC, 1, 2]);
+        kept.keep((9, 0, [2; SEMANTICS]), "// another", &[SPIRV_MAGIC, 5]);
+        let key = PipelineKey { blend: Some(0x76), logic_op: None, mask: 0xF, depth: true, vertex: VertexStage::Placed, fragment: [3; FRAGMENT_CONSTANTS] };
+        kept.drew(key, None);
+        kept.drew(PipelineKey { blend: None, logic_op: Some(LogicOp::Xor), vertex: VertexStage::Translated(vk::ShaderModule::null()), ..key }, Some((7, 3, [1; SEMANTICS])));
+        kept
     }
 
-    fn pipelines() -> HashSet<Drawn> {
-        let key = PipelineKey { blend: Some(0x76), logic_op: None, mask: 0xF, depth: true, vertex: VertexStage::Placed, fragment: [3; FRAGMENT_CONSTANTS] };
-        let translated = PipelineKey { blend: None, logic_op: Some(LogicOp::Xor), vertex: VertexStage::Translated(vk::ShaderModule::null()), ..key };
-        HashSet::from([(key, None), (translated, Some((7, 3, [1; SEMANTICS])))])
+    fn bytes(kept: &KeptPrograms, stamp: u64) -> Vec<u8> {
+        let programs: Vec<Entry> = kept.programs.values().cloned().collect();
+        let pipelines: Vec<Entry> = kept.pipelines.values().cloned().collect();
+        file(stamp, &programs, &pipelines)
     }
 
     #[test]
     fn what_was_kept_reads_back_as_written() {
-        assert_eq!(decode(&encode(&programs(), &pipelines(), 42), 42), (programs(), pipelines()));
+        let kept = kept();
+        let (programs, pipelines) = decode(&bytes(&kept, 42), 42);
+        assert_eq!((programs, pipelines), (kept.programs.clone(), kept.pipelines.clone()));
+        assert_eq!(kept.get(&(9, 0, [2; SEMANTICS])), Some(("// another".to_owned(), vec![SPIRV_MAGIC, 5])));
     }
 
     #[test]
     fn another_builds_file_is_dropped() {
-        let (programs, pipelines) = decode(&encode(&programs(), &pipelines(), 42), 43);
+        let (programs, pipelines) = decode(&bytes(&kept(), 42), 43);
         assert!(programs.is_empty() && pipelines.is_empty());
     }
 
     #[test]
     fn a_damaged_or_cut_short_entry_is_left_out() {
-        let bytes = encode(&programs(), &HashSet::new(), 42);
+        let mut kept = kept();
+        kept.pipelines.clear();
+        let bytes = bytes(&kept, 42);
         let mut damaged = bytes.clone();
         // a byte of the first translation's GLSL
         damaged[4 + 8 + 4 + 8 + 4 + 4 * SEMANTICS + 4] ^= 1;

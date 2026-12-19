@@ -1151,11 +1151,13 @@ enum Made {
 
 /// the jobs waiting for the compiler threads, translations first (they're quick and pipelines wait for them),
 /// then the generic pipelines made at the start, which draws fall back on,
-/// then the pipelines asked for last (those are what's being drawn now), and if the threads should stop
+/// then the pipelines asked for last (those are what's being drawn now), then those kept from earlier runs,
+/// and if the threads should stop
 struct Queue {
     translations: VecDeque<Job>,
     generic: VecDeque<Job>,
     compiles: Vec<Job>,
+    kept: VecDeque<Job>,
     stopped: bool,
     /// pipelines compiled since the cache was last kept on disk, and when that was, a thread w/ nothing else to do sees to it
     compiled: usize,
@@ -1190,6 +1192,7 @@ impl Compiler {
         let waiting = Queue {
             translations: VecDeque::new(),
             generic: VecDeque::new(),
+            kept: VecDeque::new(),
             compiles: Vec::new(),
             stopped: false,
             compiled: 0,
@@ -1210,13 +1213,20 @@ impl Compiler {
         Compiler { queue, made, outstanding: 0, asked: QuickSet::default(), threads }
     }
 
-    /// queues a generic pipeline ahead of the pipelines asked for, unless there are no threads, then it's not made till a draw needs it
-    fn send_generic(&mut self, job: Job) {
+    /// queues a pipeline made at the start, unless there are no threads, then it's not made till a draw needs it:
+    /// a generic one ahead of the pipelines asked for, one kept from earlier runs after them
+    fn send_start(&mut self, job: Job, kept: bool) {
         if self.threads.is_empty() {
             return;
         }
         let (queue, ready) = &*self.queue;
-        queue.lock().unwrap_or_else(PoisonError::into_inner).generic.push_back(job);
+        let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept {
+            waiting.kept.push_back(job);
+        } else {
+            waiting.generic.push_back(job);
+        }
+        drop(waiting);
         ready.notify_one();
         self.outstanding += 1;
     }
@@ -1244,6 +1254,7 @@ impl Compiler {
         waiting.stopped = true;
         waiting.translations.clear();
         waiting.generic.clear();
+        waiting.kept.clear();
         waiting.compiles.clear();
         ready.notify_all();
         drop(waiting);
@@ -1280,7 +1291,7 @@ fn compile(
                 return;
             }
             if let Some(job) =
-                waiting.translations.pop_front().or_else(|| waiting.generic.pop_front()).or_else(|| waiting.compiles.pop())
+                waiting.translations.pop_front().or_else(|| waiting.generic.pop_front()).or_else(|| waiting.compiles.pop()).or_else(|| waiting.kept.pop_front())
             {
                 break job;
             }
@@ -1900,7 +1911,7 @@ impl Hardware {
             if dynamic.blend && !hardware.waits {
                 for key in generic_keys(hardware.shades) {
                     let module = hardware.vertex_module(key.vertex);
-                    hardware.compiler.send_generic(Job::Compile(key, module));
+                    hardware.compiler.send_start(Job::Compile(key, module), false);
                 }
             }
             if !hardware.waits {
@@ -3083,7 +3094,9 @@ impl Hardware {
         }
         let program = match key.vertex {
             VertexStage::Translated(module) => {
-                let Some((&program, _)) = self.translated.iter().find(|(_, &made)| made == Translation::Done(module)) else { return };
+                // programs differing only in words they never run share a module, the same one is kept each run
+                let shared = self.translated.iter().filter(|(_, &made)| made == Translation::Done(module));
+                let Some(program) = shared.map(|(&program, _)| program).min() else { return };
                 Some(program)
             }
             _ => None,
@@ -3094,7 +3107,7 @@ impl Hardware {
     /// asks the compiler for the pipelines drawn w/ in earlier runs, while the title starts, so a scene seen b4 finds
     /// them made; their programs' kept translations become modules right away
     fn prewarm(&mut self) {
-        // a pipeline asked for and never made would leave its draws on the generic shader for good
+        // w/o compiler threads nothing would make them
         if self.compiler.threads.is_empty() {
             return;
         }
@@ -3112,10 +3125,9 @@ impl Hardware {
                 }
                 None => key.vertex,
             };
+            // not asked for, a draw needing it first makes it the way it did b4
             let key = PipelineKey { vertex, ..key };
-            if self.compiler.asked.insert(key) {
-                self.compiler.send_generic(Job::Compile(key, self.vertex_module(vertex)));
-            }
+            self.compiler.send_start(Job::Compile(key, self.vertex_module(vertex)), true);
         }
     }
 
@@ -3499,7 +3511,7 @@ impl Hardware {
                     Some(&module) => module,
                     None => {
                         let info = vk::ShaderModuleCreateInfo::default().code(&words);
-                        // safe bc the words are SPIR-V naga made and validated
+                        // safe bc the words are SPIR-V naga made and validated, or kept from a run that did, checked as kept.rs reads them
                         match unsafe { self.device.create_shader_module(&info, None) } {
                             Ok(module) => {
                                 self.modules.insert(source, module);
