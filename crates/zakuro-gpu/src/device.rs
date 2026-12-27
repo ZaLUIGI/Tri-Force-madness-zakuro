@@ -18,6 +18,8 @@ pub struct SharedDevice {
     pub(crate) statistics: bool,
     /// the blend state draws set as they go
     pub(crate) dynamic: crate::raster::hardware::Dynamic,
+    /// does the device push descriptors
+    pub(crate) pushes: bool,
 }
 
 impl SharedDevice {
