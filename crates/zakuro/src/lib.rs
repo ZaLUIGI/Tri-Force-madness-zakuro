@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use zakuro_common::Screen;
@@ -389,12 +389,7 @@ fn run_options(
     } else if let Some(code) = app.options.room.clone() {
         app.enter_room(&code);
     }
-    app.audio = if app.options.mute {
-        None
-    } else {
-        audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE).inspect_err(|error| log::warn!("no sound, {error}")).ok()
-    };
-    app.apply_volume();
+    app.open_audio();
 
     let event_loop = events().expect("create an event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -772,6 +767,14 @@ what went wrong. To draw in software without this message, turn off \"Draw the 3
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if let (Some(window), Some(backend)) = (&self.window, &mut self.backend) {
+            if let Err(error) = backend.enter_window(window) {
+                log::error!("could not show the game again, {error}");
+                event_loop.exit();
+            }
+            self.open_audio();
+        }
         if self.window.is_some() {
             return;
         }
@@ -874,13 +877,18 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// the system takes the window back once another app is in front, and the game may draw on its device
-    /// shortcut: leaving the app ends the game, until the renderer can outlive the window
+    /// the system takes the window back once another app is in front, the game waits for the next one
     #[cfg(target_os = "android")]
-    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        self.back_to_library();
-        self.backend = None;
-        event_loop.exit();
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(backend) = &mut self.backend {
+            backend.leave_window();
+        }
+        self.audio = None;
+        // fingers lifted meanwhile never say so
+        self.finger = None;
+        self.mouse_down = false;
+        self.touch();
+        self.keyboard.release();
     }
 
     /// with --shared-keyboard, the keys this window binds reach its game while another window is in front
@@ -1129,7 +1137,12 @@ impl App {
 
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
-        let PhysicalKey::Code(code) = event.physical_key else { return };
+        let code = match event.physical_key {
+            PhysicalKey::Code(code) => code,
+            // Android's Back, which has no key of its own
+            _ if event.logical_key == Key::Named(NamedKey::BrowserBack) => KeyCode::Escape,
+            _ => return,
+        };
         // Escape leaves a controller binding waiting for a button as it was
         if pressed && code == KeyCode::Escape && self.menus.rebinding_pad.take().is_some() {
             return;
@@ -1288,6 +1301,15 @@ impl App {
                 let _ = window.request_inner_size(self.window_size());
             }
         }
+    }
+
+    fn open_audio(&mut self) {
+        self.audio = if self.options.mute {
+            None
+        } else {
+            audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE).inspect_err(|error| log::warn!("no sound, {error}")).ok()
+        };
+        self.apply_volume();
     }
 
     fn apply_volume(&self) {

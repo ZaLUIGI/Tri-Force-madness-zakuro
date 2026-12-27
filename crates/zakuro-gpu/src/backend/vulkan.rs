@@ -414,6 +414,36 @@ impl VulkanPresenter {
         Ok(presenter)
     }
 
+    /// lets go of a window the system takes back, what was drawn and the device stay for the next one
+    pub fn leave_window(&mut self) {
+        // safe bc nothing draws on the window's images once the device is idle
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.destroy_swapchain_resources();
+            self.swapchain_device.destroy_swapchain(self.swapchain, None);
+            self.surface_instance.destroy_surface(self.surface, None);
+        }
+        self.swapchain = vk::SwapchainKHR::null();
+        self.surface = vk::SurfaceKHR::null();
+        self.extent = vk::Extent2D::default();
+        self.stale = false;
+    }
+
+    /// shows on a new window after leave_window
+    pub fn enter_window(&mut self, window: &(impl HasDisplayHandle + HasWindowHandle)) -> Result<(), PresentError> {
+        let display = window.display_handle().map_err(|e| fail(format!("no display handle: {e}")))?;
+        let handle = window.window_handle().map_err(|e| fail(format!("no window handle: {e}")))?;
+        self.surface = unsafe { ash_window::create_surface(&self._entry, &self.instance, display.as_raw(), handle.as_raw(), None) }
+            .map_err(vk_fail("creating the surface"))?;
+        let shows = unsafe { self.surface_instance.get_physical_device_surface_support(self.physical_device, self.queue_family, self.surface) };
+        // the render pass and what draws in it were made for the first window's format
+        if !shows.unwrap_or(false) || choose_format(&self.surface_instance, self.physical_device, self.surface)?.format != self.surface_format.format {
+            return Err(fail("the new window takes other pictures than the last one".to_owned()));
+        }
+        self.stale = true;
+        Ok(())
+    }
+
     fn build_swapchain(&mut self) -> Result<(), PresentError> {
         let capabilities = unsafe {
             self.surface_instance
@@ -820,6 +850,10 @@ impl Presenter for VulkanPresenter {
         right: ScreenImage<'_>,
         overlay: &Overlay,
     ) -> Result<(), PresentError> {
+        if self.surface == vk::SurfaceKHR::null() {
+            self.defer(overlay);
+            return Ok(());
+        }
         if self.stale {
             // the swapchain no longer matches the window
             // rebuilding it is what lets a minimized window come back, while minimized the surface has no size,

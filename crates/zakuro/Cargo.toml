@@ -43,6 +43,7 @@ rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] 
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30", features = ["serde", "android-native-activity"] }
+jni = "0.22"
 
 # the computer's camera, for the console's, w/ the frames turned into pictures here instead of by its C decoder
 [target.'cfg(target_os = "linux")'.dependencies]

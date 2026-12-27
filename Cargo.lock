@@ -4818,6 +4818,7 @@ dependencies = [
  "glutin-winit",
  "hidapi",
  "image",
+ "jni 0.22.4",
  "log",
  "nokhwa",
  "raw-window-handle",

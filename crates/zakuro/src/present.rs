@@ -73,6 +73,22 @@ impl Backend {
         }
     }
 
+    /// lets go of the window's surface while the system has it back
+    #[cfg(target_os = "android")]
+    pub fn leave_window(&mut self) {
+        if let Backend::Vulkan(presenter) = self {
+            presenter.leave_window();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn enter_window(&mut self, window: &Window) -> Result<(), PresentError> {
+        match self {
+            Backend::Vulkan(presenter) => presenter.enter_window(window),
+            _ => Err(PresentError::Backend("only Vulkan can change windows".to_owned())),
+        }
+    }
+
     /// does showing a frame wait for the display, the OpenGL swap waits for vblank
     pub fn waits_for_display(&self) -> bool {
         match self {
