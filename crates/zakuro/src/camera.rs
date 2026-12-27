@@ -169,6 +169,7 @@ fn decode(bytes: &[u8], format: nokhwa::utils::FrameFormat, width: u32, height: 
 }
 
 /// red, green and blue of a camera's Y, U and V, ITU R BT.601 w/ Y from 16 to 235, like cameras send it
+#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
 fn from_yuv(y: u8, u: u8, v: u8) -> [u8; 3] {
     let (y, u, v) = (1.164 * (y as f32 - 16.0), u as f32 - 128.0, v as f32 - 128.0);
     let byte = |value: f32| value.round().clamp(0.0, 255.0) as u8;

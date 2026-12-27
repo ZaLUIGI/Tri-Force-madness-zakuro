@@ -29,7 +29,6 @@ egui-winit = { version = "0.36", default-features = false, features = ["clipboar
 ab_glyph = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.6"
-rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 recomp3ds = { git = "https://github.com/fearkov/3dsrecomp" }
 sha2 = "0.10"
@@ -37,6 +36,13 @@ gilrs = { version = "0.11.2", features = ["serde-serialize"] }
 
 [dev-dependencies]
 zakuro-fs = { workspace = true, features = ["testing"] }
+
+# Android has no file dialogs of the kind it opens
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", features = ["serde", "android-native-activity"] }
 
 # the computer's camera, for the console's, w/ the frames turned into pictures here instead of by its C decoder
 [target.'cfg(target_os = "linux")'.dependencies]

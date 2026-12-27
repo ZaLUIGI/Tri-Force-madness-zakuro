@@ -1,6 +1,8 @@
 //! Zakuro's frontend, a window showing the game library or a game w/ a menu over it,
 //! plus the loop that drives the emulated console one frame at a time
 
+#[cfg(target_os = "android")]
+pub mod android;
 mod audio;
 mod camera;
 mod cli;
@@ -23,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
@@ -258,6 +260,16 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
             std::process::exit(2);
         }
     };
+    run_options(options, linked, overlay, EventLoop::new);
+}
+
+/// runs the emulator w/ the options given, in the event loop events makes
+fn run_options(
+    options: cli::Options,
+    linked: Option<Linked>,
+    overlay: Option<Box<dyn GameOverlay>>,
+    events: impl FnOnce() -> Result<EventLoop<()>, winit::error::EventLoopError>,
+) {
     if let Some(port) = options.room_server {
         serve_room(port);
         return;
@@ -319,6 +331,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         window: None,
         audio: None,
         mouse_down: false,
+        finger: None,
         tilting_from: None,
         cursor: (0.0, 0.0),
         last_title_update: Instant::now(),
@@ -383,7 +396,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     };
     app.apply_volume();
 
-    let event_loop = EventLoop::new().expect("create an event loop");
+    let event_loop = events().expect("create an event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("zakuro: {error}");
@@ -404,6 +417,22 @@ fn show_folder(folder: &Path) {
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(error) => log::warn!("showing {}: {error}", folder.display()),
     }
+}
+
+/// asks the player for a picture, or for a folder
+#[cfg(not(target_os = "android"))]
+fn choose(title: &str, picture: bool) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title(title);
+    match picture {
+        true => dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file(),
+        false => dialog.pick_folder(),
+    }
+}
+
+/// Android has no such dialog
+#[cfg(target_os = "android")]
+fn choose(_title: &str, _picture: bool) -> Option<PathBuf> {
+    None
 }
 
 /// the system's place for a program's data
@@ -641,6 +670,8 @@ struct App {
     top_shape: settings::TopShape,
     /// the left button is down, and where the pointer is, in window pixels
     mouse_down: bool,
+    /// the finger touching the bottom screen, by its id
+    finger: Option<u64>,
     /// where the pointer was when the right button went down, it tilts the console while held
     tilting_from: Option<(f32, f32)>,
     cursor: (f32, f32),
@@ -837,9 +868,19 @@ impl ApplicationHandler for App {
                 self.touch();
                 self.tilt();
             }
+            WindowEvent::Touch(touch) => self.finger(touch, consumed),
             WindowEvent::RedrawRequested => self.step(event_loop),
             _ => {}
         }
+    }
+
+    /// the system takes the window back once another app is in front, and the game may draw on its device
+    /// shortcut: leaving the app ends the game, until the renderer can outlive the window
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.back_to_library();
+        self.backend = None;
+        event_loop.exit();
     }
 
     /// with --shared-keyboard, the keys this window binds reach its game while another window is in front
@@ -1197,6 +1238,24 @@ impl App {
         }));
     }
 
+    /// the first finger down on the bottom screen touches it, the others are the overlay's
+    fn finger(&mut self, touch: Touch, consumed: bool) {
+        let at = (touch.location.x as f32, touch.location.y as f32);
+        let lands = |bottom: Viewport| (bottom.x..bottom.x + bottom.width).contains(&at.0) && (bottom.y..bottom.y + bottom.height).contains(&at.1);
+        if touch.phase == TouchPhase::Started && self.finger.is_none() && !self.pointer_taken(consumed) && self.bottom_viewport().is_some_and(lands) {
+            self.finger = Some(touch.id);
+        }
+        if self.finger != Some(touch.id) {
+            return;
+        }
+        if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.finger = None;
+        }
+        self.cursor = at;
+        self.mouse_down = self.finger.is_some();
+        self.touch();
+    }
+
     /// tilts the console while the right button's held, toward where the pointer went and by how far,
     /// like Citra's motion emulation, which titles were tried w/, letting go stands it upright again
     fn tilt(&mut self) {
@@ -1499,7 +1558,7 @@ impl App {
             }
             Action::CancelWaiting => self.waiting.clear(),
             Action::ChooseFolder => {
-                if let Some(folder) = rfd::FileDialog::new().set_title("Where your games are").pick_folder() {
+                if let Some(folder) = choose("Where your games are", false) {
                     self.settings.games = Some(folder.clone());
                     self.settings.save();
                     self.library.scan(&folder);
@@ -1528,22 +1587,14 @@ impl App {
                 self.dlp_own = None;
             }
             Action::ChooseCameraPicture => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the cameras")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file();
-                if let Some(file) = picked {
+                if let Some(file) = choose("A picture for the cameras", true) {
                     self.settings.camera = CameraSource::Picture;
                     self.settings.camera_picture = Some(file);
                     self.apply_settings();
                 }
             }
             Action::ChooseBackground => {
-                let picked = rfd::FileDialog::new()
-                    .set_title("A picture for the library")
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file();
-                if let Some(file) = picked {
+                if let Some(file) = choose("A picture for the library", true) {
                     self.settings.background = Some(file);
                     self.settings.save();
                 }

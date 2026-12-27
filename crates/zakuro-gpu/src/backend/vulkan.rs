@@ -477,6 +477,13 @@ impl VulkanPresenter {
             log::info!("presenting in {} mode, of {}", name(present_mode), all.join(", "));
         }
 
+        // the picture is drawn upright, a phone held sideways leaves turning it to the system
+        let transform = if capabilities.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            capabilities.current_transform
+        };
+
         let old = self.swapchain;
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
@@ -487,7 +494,7 @@ impl VulkanPresenter {
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(capabilities.current_transform)
+            .pre_transform(transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
             .present_mode(present_mode)
             .clipped(true)
@@ -925,6 +932,8 @@ impl Presenter for VulkanPresenter {
 
         match result {
             Ok(false) if !suboptimal => Ok(()),
+            // Android says so on every frame it turns, and reports a new size by itself
+            Ok(_) if cfg!(target_os = "android") => Ok(()),
             Ok(_) => {
                 self.stale = true;
                 Ok(())
