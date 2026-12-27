@@ -43,6 +43,8 @@ const PING_STEADY: u16 = 3;
 pub const GRACE: Duration = Duration::from_secs(30);
 /// the most packets each side keeps to send again after losing the room, many seconds of a game's traffic
 const KEPT_MOST: usize = 4096;
+/// the most bytes of them, so a room can't fill the server's memory
+const KEPT_BYTES: usize = 2 << 20;
 
 /// coming back to a seat: its MAC and key, and how many packets the member had from the room
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -54,28 +56,32 @@ struct Rejoin {
 
 /// packets sent, numbered from 1, the latest kept, to send again those the other side never got
 struct Sent<T> {
-    kept: VecDeque<(u64, T)>,
+    /// each w/ its number and size
+    kept: VecDeque<(u64, usize, T)>,
     count: u64,
+    bytes: usize,
 }
 
 impl<T> Default for Sent<T> {
     fn default() -> Sent<T> {
-        Sent { kept: VecDeque::new(), count: 0 }
+        Sent { kept: VecDeque::new(), count: 0, bytes: 0 }
     }
 }
 
 impl<T: Clone> Sent<T> {
-    fn keep(&mut self, packet: T) {
+    fn keep(&mut self, packet: T, bytes: usize) {
         self.count += 1;
-        if self.kept.len() >= KEPT_MOST {
-            self.kept.pop_front();
+        self.bytes += bytes;
+        self.kept.push_back((self.count, bytes, packet));
+        while self.kept.len() > KEPT_MOST || self.bytes > KEPT_BYTES {
+            let Some((_, bytes, _)) = self.kept.pop_front() else { break };
+            self.bytes -= bytes;
         }
-        self.kept.push_back((self.count, packet));
     }
 
     /// those after the first received, oldest first
     fn after(&self, received: u64) -> impl Iterator<Item = &T> {
-        self.kept.iter().filter(move |(number, _)| *number > received).map(|(_, packet)| packet)
+        self.kept.iter().filter(move |(number, ..)| *number > received).map(|(_, _, packet)| packet)
     }
 }
 
@@ -178,11 +184,16 @@ enum FromRoom {
 }
 
 fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<()> {
+    stream.write_all(&framed(message)?)
+}
+
+/// the message as it goes over the wire, its length first
+fn framed<T: Serialize>(message: &T) -> std::io::Result<Vec<u8>> {
     let body = postcard::to_allocvec(message).map_err(std::io::Error::other)?;
     let mut framed = Vec::with_capacity(4 + body.len());
     framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
     framed.extend_from_slice(&body);
-    stream.write_all(&framed)
+    Ok(framed)
 }
 
 fn read<T: DeserializeOwned>(stream: &mut impl Read) -> std::io::Result<T> {
@@ -487,9 +498,10 @@ impl Connection {
                         let Ok(current) = sending.stream.lock() else { return };
                         if let Some(mut stream) = current.as_ref() {
                             let _ = write(&mut stream, &message);
-                            if matches!(message, ToRoom::Packet { .. }) {
+                            if let ToRoom::Packet { body, .. } = &message {
+                                let bytes = body.len();
                                 if let Ok(mut sent) = sending.sent.lock() {
-                                    sent.keep(message);
+                                    sent.keep(message, bytes);
                                 }
                             }
                             break;

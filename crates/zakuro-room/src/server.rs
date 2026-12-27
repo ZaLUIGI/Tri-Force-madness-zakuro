@@ -4,9 +4,11 @@
 //! given and writes no one's address anywhere
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,7 +16,7 @@ use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::OsRng;
 
 use crate::code::{Code, RoomName, NAMES};
-use crate::{read, write, Ask, FromRoom, Listed, Mac, Member, Sent, Shown, ToRoom, BROADCAST, SHOWN_MOST, GRACE, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
+use crate::{framed, read, Ask, FromRoom, Listed, Mac, Member, Sent, Shown, ToRoom, BROADCAST, SHOWN_MOST, GRACE, KEPT_BYTES, LET_IN, PATIENCE, PING_EVERY, PING_STEADY, VERSION};
 
 /// what the server holds to, so it can share a small machine w/ other services
 #[derive(Debug, Clone, PartialEq)]
@@ -41,8 +43,16 @@ impl Default for Limits {
 const WRONG_CODE_TRIES: u32 = 5;
 /// public rooms a list gives at most
 const LISTED_MOST: usize = 50;
+/// connections one address may hold at once, enough for a few players behind one router
+pub(crate) const CONNECTIONS_MOST: usize = 16;
 /// the answer to any rejoin that fails
 pub(crate) const SEAT_GONE: &str = "the seat in the room is gone";
+/// a member answers every ping, one this quiet has lost the room
+const SILENT: Duration = Duration::from_secs(10);
+/// bytes any message counts as at least, so one that reaches nobody isn't free
+const MESSAGE_LEAST: usize = 64;
+/// bytes that may wait to go to one member, all that's kept for them and some more
+const WAITING_MOST: usize = KEPT_BYTES + (1 << 20);
 /// how often the status file is written
 const STATUS_EVERY: Duration = Duration::from_secs(10);
 
@@ -59,11 +69,31 @@ struct House {
     rooms: Mutex<HashMap<RoomName, Arc<Mutex<Room>>>>,
     /// each address's tries this minute, when the minute began; kept only in memory
     tries: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    /// how many connections each address holds
+    held: Mutex<HashMap<IpAddr, usize>>,
     month: Mutex<Month>,
     /// where the status goes, and this month's traffic is read back from after a restart
     status: Option<PathBuf>,
     /// what Ping and Pong count time from
     started: Instant,
+}
+
+/// one of the connections an address holds, given back when dropped
+struct Held {
+    house: Arc<House>,
+    address: IpAddr,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Ok(mut held) = self.house.held.lock() else { return };
+        if let Some(count) = held.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.address);
+            }
+        }
+    }
 }
 
 /// what passed thru the server this calendar month
@@ -95,10 +125,19 @@ struct Room {
     shown: Vec<u8>,
 }
 
-/// a member, the stream they're written thru, and since when they're gone, if they are
+/// what goes to a member, sent by a thread of its own, so a room never waits on a slow one
+struct Outbox {
+    /// none closes the stream once all b4 it is sent
+    queue: Sender<Option<Vec<u8>>>,
+    /// bytes in the queue
+    waiting: Arc<AtomicUsize>,
+    stream: TcpStream,
+}
+
+/// a member, what goes to them, and since when they're gone, if they are
 struct Seat {
     member: Member,
-    stream: Arc<Mutex<TcpStream>>,
+    outbox: Arc<Outbox>,
     key: u64,
     away: Option<Instant>,
     /// the packets the room sent them
@@ -110,6 +149,53 @@ struct Seat {
     /// the opener let them in; till then only the opener hears them, and they hear only the opener
     admitted: bool,
     came: Instant,
+}
+
+impl Outbox {
+    /// held stays taken till the last of it is sent
+    fn new(stream: &TcpStream, held: Arc<Held>) -> std::io::Result<Arc<Outbox>> {
+        let (queue, queued) = channel::<Option<Vec<u8>>>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let (mut writer, left) = (stream.try_clone()?, waiting.clone());
+        std::thread::Builder::new().name("room sending".into()).spawn(move || {
+            while let Ok(Some(message)) = queued.recv() {
+                if writer.write_all(&message).is_err() {
+                    break;
+                }
+                left.fetch_sub(message.len().max(MESSAGE_LEAST), Ordering::Relaxed);
+            }
+            let _ = writer.shutdown(Shutdown::Both);
+            drop(held);
+        })?;
+        Ok(Arc::new(Outbox { queue, waiting, stream: stream.try_clone()? }))
+    }
+
+    /// queues message, the bytes it takes; a member too far behind is cut off, to come back for what they missed
+    fn send(&self, message: &FromRoom) -> usize {
+        let Ok(message) = framed(message) else { return 0 };
+        let bytes = message.len().max(MESSAGE_LEAST);
+        if self.waiting.fetch_add(bytes, Ordering::Relaxed) + bytes > WAITING_MOST {
+            self.cut();
+            return 0;
+        }
+        let _ = self.queue.send(Some(message));
+        bytes
+    }
+
+    fn refuse(&self, reason: impl Into<String>) {
+        self.send(&FromRoom::Refused(reason.into()));
+        self.close();
+    }
+
+    /// closes the stream once what waits is sent
+    fn close(&self) {
+        let _ = self.queue.send(None);
+    }
+
+    /// closes the stream at once
+    fn cut(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
 }
 
 /// a number no one guesses, for coming back to a seat or naming a room
@@ -142,13 +228,11 @@ impl Room {
         self.taken.iter().filter(|seat| seat.admitted).map(|seat| seat.member.clone()).collect()
     }
 
-    fn announce(&self) {
+    /// tells the members who's here, the bytes that took
+    fn announce(&self) -> usize {
         let members = FromRoom::Members(self.members());
-        for seat in self.taken.iter().filter(|seat| seat.away.is_none() && seat.admitted) {
-            if let Ok(mut stream) = seat.stream.lock() {
-                let _ = write(&mut *stream, &members);
-            }
-        }
+        let told = self.taken.iter().filter(|seat| seat.away.is_none() && seat.admitted);
+        told.map(|seat| seat.outbox.send(&members)).sum()
     }
 
     /// lets go of seats kept longer than GRACE, and of those nobody let in in time
@@ -157,10 +241,7 @@ impl Room {
         self.taken.retain(|seat| {
             let waited_out = !seat.admitted && seat.came.elapsed() > LET_IN + PATIENCE;
             if waited_out {
-                if let Ok(mut stream) = seat.stream.lock() {
-                    let _ = write(&mut *stream, &FromRoom::Refused("nobody in the room let you in".to_owned()));
-                    let _ = stream.shutdown(Shutdown::Both);
-                }
+                seat.outbox.refuse("nobody in the room let you in");
             }
             seat.away.is_none_or(|since| since.elapsed() < GRACE) && !waited_out
         });
@@ -195,6 +276,17 @@ impl House {
         let (_, count) = all.entry(address).or_insert((Instant::now(), 0));
         *count = count.saturating_add(tries);
         *count <= self.limits.tries_per_minute
+    }
+
+    /// a place for one more connection from address, none when it holds all it may
+    fn hold(self: &Arc<House>, address: IpAddr) -> Option<Held> {
+        let mut held = self.held.lock().ok()?;
+        let count = held.entry(address).or_insert(0);
+        if *count >= CONNECTIONS_MOST {
+            return None;
+        }
+        *count += 1;
+        Some(Held { house: self.clone(), address })
     }
 
     /// counts bytes passed along this month
@@ -334,22 +426,30 @@ impl Server {
             limits,
             rooms: Mutex::new(HashMap::new()),
             tries: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
             month: Mutex::new(month),
             status,
             started: Instant::now(),
         });
         let (stopping, taking) = (stop.clone(), house.clone());
         std::thread::Builder::new().name("rooms".into()).spawn(move || {
+            let mut failing = false;
             while !stopping.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, address)) => {
-                        let (stopping, house) = (stopping.clone(), taking.clone());
-                        let _ = std::thread::Builder::new().name("room member".into()).spawn(move || seat(stream, address.ip(), &house, &stopping));
+                        failing = false;
+                        let Some(held) = taking.hold(address.ip()) else { continue };
+                        let stopping = stopping.clone();
+                        let _ = std::thread::Builder::new().name("room member".into()).spawn(move || seat(stream, Arc::new(held), &stopping));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
                     Err(error) => {
-                        log::warn!("the room server stopped taking members, {error}");
-                        break;
+                        // out of files or memory for now, those come back as members leave
+                        if !failing {
+                            log::warn!("the room server could not take a connection, {error}");
+                        }
+                        failing = true;
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
@@ -364,9 +464,7 @@ impl Server {
                     if let Ok(mut room) = room.lock() {
                         room.let_go();
                         for seat in room.taken.iter().filter(|seat| seat.away.is_none()) {
-                            if let Ok(mut stream) = seat.stream.lock() {
-                                let _ = write(&mut *stream, &ping);
-                            }
+                            seat.outbox.send(&ping);
                         }
                     }
                 }
@@ -406,9 +504,7 @@ impl Server {
         for room in rooms {
             if let Ok(room) = room.lock() {
                 for seat in &room.taken {
-                    if let Ok(stream) = seat.stream.lock() {
-                        let _ = stream.shutdown(Shutdown::Both);
-                    }
+                    seat.outbox.cut();
                 }
             }
         }
@@ -446,33 +542,32 @@ fn refusal(room: &Room, limits: &Limits, version: u32, nickname: &str, build: &s
     }
 }
 
-fn refuse(stream: &mut TcpStream, reason: impl Into<String>) {
-    let _ = write(stream, &FromRoom::Refused(reason.into()));
-}
-
 /// a member's stay in a room, hello to leaving or losing the room
-fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool) {
+fn seat(mut stream: TcpStream, held: Arc<Held>, stop: &AtomicBool) {
+    let (house, address) = (&held.house, held.address);
     // on windows a stream inherits the listener's nonblocking, the member would vanish at the first read w/ nothing to read yet
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(PATIENCE));
     let _ = stream.set_read_timeout(Some(PATIENCE));
     let Ok(ToRoom::Hello { version, nickname, build, ask, rejoin }) = read(&mut stream) else { return };
-    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_read_timeout(Some(SILENT));
+    let Ok(outbox) = Outbox::new(&stream, held.clone()) else { return };
     if let Some(reason) = version_refusal(version) {
-        return refuse(&mut stream, reason);
+        return outbox.refuse(reason);
     }
     // listing gives only what's public, it costs no try
     if matches!(ask, Ask::List) {
-        let _ = write(&mut stream, &FromRoom::Rooms(house.listed(&build)));
-        return;
+        outbox.send(&FromRoom::Rooms(house.listed(&build)));
+        return outbox.close();
     }
     if rejoin.is_none() && !house.try_from(address, 1) {
-        return refuse(&mut stream, "too many tries, wait a minute");
+        return outbox.refuse("too many tries, wait a minute");
     }
     // a failed rejoin costs a try, and says the same whether the room is there or not
-    let seat_gone = |stream: &mut TcpStream| {
+    let seat_gone = || {
         house.try_from(address, 1);
-        refuse(stream, SEAT_GONE)
+        outbox.refuse(SEAT_GONE)
     };
     let found = match &ask {
         Ask::Open { public } => house.open(&build, *public),
@@ -480,31 +575,29 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
         Ask::List => return,
     };
     if rejoin.is_some() && found.is_err() {
-        return seat_gone(&mut stream);
+        return seat_gone();
     }
     let room = match found {
         Ok(room) => room,
-        Err(reason) => return refuse(&mut stream, reason),
+        Err(reason) => return outbox.refuse(reason),
     };
-    let Ok(writer) = stream.try_clone() else { return };
-    let writer = Arc::new(Mutex::new(writer));
     let mac = {
         let Ok(mut room) = room.lock() else { return };
         let back = rejoin.and_then(|rejoin| room.taken.iter().position(|seat| seat.member.mac == rejoin.mac && seat.key == rejoin.key));
         let opening = matches!(ask, Ask::Open { .. });
         if back.is_none() {
             if rejoin.is_some() {
-                return seat_gone(&mut stream);
+                return seat_gone();
             }
             // a room its opener left has nobody to let others in
             if !opening && room.taken.is_empty() {
-                return refuse(&mut stream, "no room has that code, or it closed");
+                return outbox.refuse("no room has that code, or it closed");
             }
             if room.barred.contains(&address) {
-                return refuse(&mut stream, "the room's opener sent you away");
+                return outbox.refuse("the room's opener sent you away");
             }
             if let Some(reason) = refusal(&room, &house.limits, version, &nickname, &build) {
-                return refuse(&mut stream, reason);
+                return outbox.refuse(reason);
             }
         }
         let (mac, key, received) = match back {
@@ -520,22 +613,22 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
             room.opener = mac;
         }
         let welcome = FromRoom::Welcome { mac, room: room.name.text(), opener: room.opener, key, received };
-        if write(&mut stream, &welcome).is_err() {
-            return;
-        }
+        outbox.send(&welcome);
         match back {
             Some(index) => {
                 let seat = &mut room.taken[index];
-                (seat.stream, seat.away, seat.member.away) = (writer.clone(), None, false);
+                // the lost stream may not know it's dead yet, and would keep counting against its address
+                seat.outbox.cut();
+                (seat.outbox, seat.away, seat.member.away) = (outbox.clone(), None, false);
                 // the game on the other end sees a gap and then all it missed, as over a slow connection
                 let received = rejoin.map_or(0, |rejoin| rejoin.received);
-                for packet in seat.sent.after(received) {
-                    let _ = write(&mut stream, packet);
-                }
+                let again: usize = seat.sent.after(received).map(|packet| outbox.send(packet)).sum();
+                house.pass(again as u64);
+                room.spend(again, house.limits.room_bytes_per_second);
             }
             None => {
                 let member = Member { nickname: nickname.clone(), mac, game: String::new(), note: String::new(), ping: None, away: false };
-                let seat = Seat { member, stream: writer.clone(), key, away: None, sent: Sent::default(), received: 0, address, admitted: opening, came: Instant::now() };
+                let seat = Seat { member, outbox: outbox.clone(), key, away: None, sent: Sent::default(), received: 0, address, admitted: opening, came: Instant::now() };
                 room.taken.push(seat);
             }
         }
@@ -545,10 +638,10 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
     let mut leaving = false;
     while !stop.load(Ordering::Relaxed) && !leaving {
         let Ok(message) = read::<ToRoom>(&mut stream) else { break };
-        let mut wait = Duration::ZERO;
-        {
+        let wait = {
             let Ok(mut room) = room.lock() else { break };
             let Some(index) = room.taken.iter().position(|seat| seat.member.mac == mac) else { break };
+            let mut passed = 0;
             match message {
                 ToRoom::Packet { to, body } => {
                     room.taken[index].received += 1;
@@ -559,38 +652,34 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
                         (false, _) => seat.member.mac == opener && (to == BROADCAST || to == opener),
                         (true, false) => mac == opener && seat.member.mac == to,
                     };
-                    let mut passed = 0;
                     for seat in room.taken.iter_mut().filter(|seat| seat.member.mac != mac && hears(seat)) {
                         let packet = FromRoom::Packet { from: mac, body: body.clone() };
                         // a stream that broke loses what's in it, the member gets it again when back
                         if seat.away.is_none() {
-                            if let Ok(mut stream) = seat.stream.lock() {
-                                let _ = write(&mut *stream, &packet);
-                            }
+                            seat.outbox.send(&packet);
                         }
-                        seat.sent.keep(packet);
+                        seat.sent.keep(packet, body.len());
                         passed += body.len();
                     }
-                    house.pass(passed as u64);
-                    wait = room.spend(passed, house.limits.room_bytes_per_second);
+                    passed = passed.max(body.len());
                 }
                 ToRoom::Playing(_) | ToRoom::Note(_) if !room.taken[index].admitted => {}
                 ToRoom::LetIn(whom) if room.opener == mac => {
                     if let Some(seat) = room.taken.iter_mut().find(|seat| seat.member.mac == whom) {
                         seat.admitted = true;
-                        room.announce();
+                        passed = room.announce();
                     }
                 }
                 ToRoom::Playing(game) => {
                     room.taken[index].member.game = game;
-                    room.announce();
+                    passed = room.announce();
                 }
                 ToRoom::Pong(sent) => {
                     let trip = (house.now().saturating_sub(sent) / 1000).min(u16::MAX as u64) as u16;
                     let member = &mut room.taken[index].member;
                     if member.ping.is_none_or(|old| old.abs_diff(trip) >= PING_STEADY) {
                         member.ping = Some(trip);
-                        room.announce();
+                        passed = room.announce();
                     }
                 }
                 ToRoom::Show(shown) if room.opener == mac && room.public.is_some() && shown.len() <= SHOWN_MOST && (shown.is_empty() || Shown::read(&shown).is_some()) => {
@@ -598,7 +687,7 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
                 }
                 ToRoom::Note(note) => {
                     room.taken[index].member.note = note;
-                    room.announce();
+                    passed = room.announce();
                 }
                 ToRoom::SendAway { mac: whom, wrong_code } if room.opener == mac && whom != mac => {
                     if let Some(gone) = room.taken.iter().position(|seat| seat.member.mac == whom) {
@@ -609,26 +698,25 @@ fn seat(mut stream: TcpStream, address: IpAddr, house: &House, stop: &AtomicBool
                         } else {
                             room.barred.push(seat.address);
                         }
-                        if let Ok(mut stream) = seat.stream.lock() {
-                            let reason = if wrong_code { "the code is wrong" } else { "the room's opener sent you away" };
-                            let _ = write(&mut *stream, &FromRoom::Refused(reason.to_owned()));
-                            let _ = stream.shutdown(Shutdown::Both);
-                        }
-                        room.announce();
+                        seat.outbox.refuse(if wrong_code { "the code is wrong" } else { "the room's opener sent you away" });
+                        passed = room.announce();
                     }
                 }
                 ToRoom::SendAway { .. } | ToRoom::LetIn(_) | ToRoom::Hello { .. } | ToRoom::Show(_) => {}
                 ToRoom::Leave => leaving = true,
             }
-        }
+            house.pass(passed as u64);
+            room.spend(passed.max(MESSAGE_LEAST), house.limits.room_bytes_per_second)
+        };
         // the room sent more than it may, its members wait and the server's traffic stays in bounds
         if !wait.is_zero() {
             std::thread::sleep(wait);
         }
     }
+    outbox.close();
     if let Ok(mut room) = room.lock() {
         // a member who came back on another stream already sits there again
-        let still_mine = |seat: &Seat| seat.member.mac == mac && Arc::ptr_eq(&seat.stream, &writer);
+        let still_mine = |seat: &Seat| seat.member.mac == mac && Arc::ptr_eq(&seat.outbox, &outbox);
         if leaving || stop.load(Ordering::Relaxed) {
             room.taken.retain(|seat| !still_mine(seat));
         } else if let Some(seat) = room.taken.iter_mut().find(|seat| still_mine(seat)) {

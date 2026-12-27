@@ -1,5 +1,5 @@
 use super::*;
-use crate::server::SEAT_GONE;
+use crate::server::{CONNECTIONS_MOST, SEAT_GONE};
 
 fn server(limits: Limits) -> (Server, String) {
     let server = Server::start(0, limits, None).unwrap();
@@ -295,4 +295,79 @@ fn a_shown_beacon_has_to_be_filled_by_its_tags() {
     frame.push(9);
     assert!(read(frame).is_none());
     assert!(read(vec![0; 11]).is_none());
+}
+
+#[test]
+fn an_address_holds_only_so_many_connections() {
+    let (_server, address) = server(Limits::default());
+    let mut silent: Vec<TcpStream> = (0..CONNECTIONS_MOST).map(|_| TcpStream::connect(&address).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(public_rooms(&address, "a").is_err(), "no place left for one more");
+    silent.clear();
+    assert!(soon(|| public_rooms(&address, "a").is_ok()), "places come back once the connections close");
+}
+
+#[test]
+fn a_member_who_stops_reading_holds_nobody_up() {
+    let (server, address) = server(Limits { room_bytes_per_second: 64 << 20, ..Limits::default() });
+    let (_deaf, welcome) = hello(&address, Ask::Open { public: None }, None);
+    let FromRoom::Welcome { room, .. } = welcome else { panic!("the room opens") };
+    let mut loud = TcpStream::connect(&address).unwrap();
+    write(&mut loud, &ToRoom::Hello { version: VERSION, nickname: "loud".into(), build: "a".into(), ask: Ask::Enter(room), rejoin: None }).unwrap();
+    let packet = ToRoom::Packet { to: BROADCAST, body: vec![0; 60_000] };
+    std::thread::spawn(move || while write(&mut loud, &packet).is_ok() {});
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while server.members().iter().any(|member| !member.away) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = tell.send(());
+    });
+    // the server is at its busiest while the buffers fill
+    std::thread::sleep(Duration::from_secs(2));
+    let began = std::time::Instant::now();
+    assert!(Connection::open_room(&address, "other", "a", false).is_ok());
+    assert!(began.elapsed() < Duration::from_secs(3), "others come in meanwhile");
+    assert!(told.recv_timeout(Duration::from_secs(15)).is_ok(), "the one who stopped answering is gone");
+}
+
+#[test]
+fn packets_kept_for_a_member_stay_within_bounds() {
+    let mut sent = Sent::default();
+    for number in 0..5u8 {
+        sent.keep(number, KEPT_BYTES / 3);
+    }
+    assert_eq!(sent.after(0).copied().collect::<Vec<_>>(), [2, 3, 4], "the latest stay");
+    assert_eq!(sent.after(4).copied().collect::<Vec<_>>(), [4]);
+}
+
+#[test]
+fn a_member_who_reads_slowly_holds_nobody_up() {
+    let (_server, address) = server(Limits { room_bytes_per_second: 64 << 20, ..Limits::default() });
+    let quiet = Connection::open_room(&address, "quiet", "a", false).unwrap();
+    let (stream, welcome) = hello(&address, Ask::Open { public: None }, None);
+    let FromRoom::Welcome { mac, room, key, .. } = welcome else { panic!("the room opens") };
+    drop(stream);
+    let mut loud = TcpStream::connect(&address).unwrap();
+    write(&mut loud, &ToRoom::Hello { version: VERSION, nickname: "loud".into(), build: "a".into(), ask: Ask::Enter(room.clone()), rejoin: None }).unwrap();
+    for _ in 0..80 {
+        write(&mut loud, &ToRoom::Packet { to: BROADCAST, body: vec![0; 60_000] }).unwrap();
+    }
+    let mut slow = TcpStream::connect(&address).unwrap();
+    let rejoin = Some(Rejoin { mac, key, received: 0 });
+    write(&mut slow, &ToRoom::Hello { version: VERSION, nickname: "stranger".into(), build: "a".into(), ask: Ask::Enter(room), rejoin }).unwrap();
+    std::thread::spawn(move || {
+        let mut some = vec![0; 32 * 1024];
+        while std::io::Read::read(&mut slow, &mut some).is_ok_and(|read| read > 0) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    });
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(12) {
+        let asked = std::time::Instant::now();
+        assert!(public_rooms(&address, "a").is_ok());
+        assert!(asked.elapsed() < Duration::from_secs(1), "the list took {:?}, {:?} in", asked.elapsed(), began.elapsed());
+        assert!(!quiet.away(), "another room lost its member");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
