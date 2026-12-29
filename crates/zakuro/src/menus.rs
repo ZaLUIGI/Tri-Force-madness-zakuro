@@ -15,6 +15,9 @@ use crate::settings::{
     game_key, CameraSource, Filter, GameSettings, Keys, Language, MicrophoneSource, Orientation, PadButtons, Renderer, Screens, Settings, Stereo3d, TopShape,
 };
 
+/// Android gives an app no file dialogs, folders to show, clipboard or C compiler, what needs one is left out there
+const DESKTOP: bool = !cfg!(target_os = "android");
+
 /// what the user asked for
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -264,11 +267,11 @@ impl Menus {
                     if ui.add_enabled(settings.games.is_some(), egui::Button::new("Refresh")).clicked() {
                         actions.push(Action::Rescan);
                     }
-                    if ui.button("Choose folder…").clicked() {
+                    if DESKTOP && ui.button("Choose folder…").clicked() {
                         actions.push(Action::ChooseFolder);
                     }
                     let outdated = idle(library.games.iter().filter(|game| game.outdated).map(Game::wanted), jobs, waiting);
-                    if !outdated.is_empty() {
+                    if DESKTOP && !outdated.is_empty() {
                         let recompile = ui.button(format!("Recompile outdated ({})", outdated.len())).on_hover_text(
                             "These games were recompiled by an older version of Zakuro. Recompiling them again gives them its improvements. They go one at a time, around ten minutes each, and games can be played meanwhile.",
                         );
@@ -300,7 +303,7 @@ impl Menus {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() / 3.0);
                     ui.label("Pick the folder your games are in to see them here.");
-                    if ui.button("Choose folder…").clicked() {
+                    if DESKTOP && ui.button("Choose folder…").clicked() {
                         actions.push(Action::ChooseFolder);
                     }
                 });
@@ -393,6 +396,7 @@ impl Menus {
                                         }
                                         ui.label(RichText::new("waiting to recompile").weak());
                                     }
+                                    _ if !DESKTOP => {}
                                     _ => {
                                         let label = if game.recompiled { "Recompile again" } else { "Recompile" };
                                         if ui.button(label).on_hover_text("Turn the game's code into native code with 3dsrecomp, which makes it run faster. It takes around ten minutes and needs a C compiler, gcc or clang, or Zig, which Zakuro offers to download when the computer has neither.").clicked() {
@@ -403,7 +407,7 @@ impl Menus {
                                         }
                                     }
                                 }
-                                if ui.button("Mods").on_hover_text("Open the game's mods folder. Files put in its romfs folder replace the game's, the way Luma3DS and Citra take mods, and a texture pack made for Citra or Azahar goes in its textures folder.").clicked() {
+                                if DESKTOP && ui.button("Mods").on_hover_text("Open the game's mods folder. Files put in its romfs folder replace the game's, the way Luma3DS and Citra take mods, and a texture pack made for Citra or Azahar goes in its textures folder.").clicked() {
                                     actions.push(Action::Mods(game.program_id));
                                 }
                                 if ui.button("Settings").on_hover_text("What this game has of its own, over the general settings.").clicked() {
@@ -471,9 +475,14 @@ impl Menus {
         if !self.menu_open {
             return actions;
         }
+        // taller than a phone held sideways, so it scrolls
+        let room = ctx.content_rect().height() - 16.0;
         egui::Window::new("Paused")
+            .id(egui::Id::new("paused"))
             .collapsible(false)
             .resizable(false)
+            .vscroll(true)
+            .max_height(room)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(&ctx, |ui| {
                 ui.label(RichText::new(name).strong());
@@ -486,7 +495,7 @@ impl Menus {
                 if wide(ui, "Reset") {
                     actions.push(Action::Reset);
                 }
-                if wide(ui, "Fullscreen") {
+                if DESKTOP && wide(ui, "Fullscreen") {
                     actions.push(Action::Fullscreen);
                 }
                 ui.add_space(4.0);
@@ -526,14 +535,15 @@ impl Menus {
                 if own_page.is_some_and(|name| wide(ui, name)) {
                     self.own_page_open = true;
                 }
-                if ui
-                    .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
-                    .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
-                    .clicked()
+                if DESKTOP
+                    && ui
+                        .add_sized([200.0, 28.0], egui::Button::new("Show the camera a picture"))
+                        .on_hover_text("Pick a picture for the console's cameras to see, a QR code's say, in place of the computer's camera.")
+                        .clicked()
                 {
                     actions.push(Action::ChooseCameraPicture);
                 }
-                if wide(ui, "Copy info for a report") {
+                if DESKTOP && wide(ui, "Copy info for a report") {
                     actions.push(Action::CopyReport);
                 }
                 if wide(ui, "Back to the library") {
@@ -796,7 +806,7 @@ impl Menus {
                         Some(folder) => ui.label(folder.display().to_string()),
                         None => ui.label(RichText::new("none").weak()),
                     };
-                    if ui.button("Choose…").clicked() {
+                    if DESKTOP && ui.button("Choose…").clicked() {
                         actions.push(Action::ChooseFolder);
                     }
                 });
@@ -1314,6 +1324,60 @@ mod tests {
         }
         let window = ctx.memory(|memory| memory.area_rect(egui::Id::new("settings"))).unwrap();
         assert!(screen.contains_rect(window), "{window:?} in {screen:?}");
+    }
+
+    /// the menu over a game stays inside a phone's screen held sideways, and a finger gets to its last row,
+    /// w/o pressing the button the swipe starts on
+    #[test]
+    fn a_finger_reaches_the_end_of_the_menu_on_a_short_screen() {
+        let ctx = egui::Context::default();
+        let mut menus = Menus { menu_open: true, ..Menus::default() };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 360.0));
+        let mut time = 0.0;
+        let mut frame = |finger: Option<(egui::TouchPhase, f32)>| {
+            let mut events = Vec::new();
+            if let Some((phase, y)) = finger {
+                let pos = egui::pos2(400.0, y);
+                events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase, pos, force: None });
+                events.push(egui::Event::PointerMoved(pos));
+                if phase != egui::TouchPhase::Move {
+                    let pressed = phase == egui::TouchPhase::Start;
+                    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                }
+                if phase == egui::TouchPhase::End {
+                    events.push(egui::Event::PointerGone);
+                }
+            }
+            time += 1.0 / 60.0;
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut actions = Vec::new();
+            ctx.run_ui(input, |ui| actions.extend(menus.game(ui, "A game", Some(1), None, true, false, &[], 0, None, Some("A page"))))
+                .drop_without_applying_deltas();
+            actions
+        };
+        // egui scrolls by dragging once it has seen a finger
+        frame(Some((egui::TouchPhase::Start, 2.0)));
+        frame(Some((egui::TouchPhase::End, 2.0)));
+        for _ in 0..3 {
+            frame(None);
+        }
+        let window = ctx.memory(|memory| memory.area_rect(egui::Id::new("paused"))).unwrap();
+        assert!(screen.contains_rect(window), "{window:?} in {screen:?}");
+
+        let mut pressed = frame(Some((egui::TouchPhase::Start, 300.0)));
+        for step in 1..=29 {
+            pressed.extend(frame(Some((egui::TouchPhase::Move, 300.0 - 10.0 * step as f32))));
+        }
+        pressed.extend(frame(Some((egui::TouchPhase::End, 10.0))));
+        for _ in 0..60 {
+            pressed.extend(frame(None));
+        }
+        assert_eq!(pressed, []);
+
+        let quit = window.bottom() - 24.0;
+        pressed.extend(frame(Some((egui::TouchPhase::Start, quit))));
+        pressed.extend(frame(Some((egui::TouchPhase::End, quit))));
+        assert_eq!(pressed, [Action::Quit]);
     }
 
     /// runs a frame of a panel w/ one row of a game's settings, clicking where the row starts when asked to

@@ -20,6 +20,8 @@ pub struct Options {
     pub recompiled: Option<String>,
     /// draw on the host GPU instead of in software, the settings' choice when not given
     pub hardware_rasterizer: Option<bool>,
+    /// the folder of games the library shows, the settings' when not given
+    pub games: Option<String>,
     /// where saves live, instead of the usual place
     pub data: Option<String>,
     /// the file this window keeps its settings in, instead of the one every window shares
@@ -122,6 +124,7 @@ pub fn parse() -> Result<Options, String> {
         test_pattern: false,
         recompiled: None,
         hardware_rasterizer: None,
+        games: None,
         data: None,
         settings: None,
         shared_keyboard: false,

@@ -26,6 +26,7 @@ pub fn run(app: AndroidApp, overlay: Box<dyn GameOverlay>) {
         log::warn!("could not take in the recompiled code, {error}");
     }
     options.rom = files(&shared, "cci").into_iter().next().map(text);
+    options.games = Some(text(shared));
     options.recompiled = Some(text(own.clone()));
     options.settings = Some(text(own.join("settings.toml")));
     options.data = Some(text(own));

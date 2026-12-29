@@ -280,6 +280,9 @@ fn run_options(
     if own_settings {
         settings.console_id = 0;
     }
+    if let Some(folder) = &options.games {
+        settings.games = Some(PathBuf::from(folder));
+    }
     // the console's own number, made the first time and kept, it tells this one apart from others over local wireless
     if settings.console_id == 0 {
         use std::hash::{BuildHasher, Hasher};
